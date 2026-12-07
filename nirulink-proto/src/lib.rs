@@ -18,6 +18,10 @@
 //! The crate has no I/O policy of its own for the machine-to-machine side
 //! (no sockets, no threads). The app contract, which apps implement without
 //! the daemon, is in [`contract`]: one self-contained file apps may copy.
+//! [`browser`] adds the browser's part of the contract and a std-only
+//! client for the browser host's socket.
+
+pub mod browser;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};

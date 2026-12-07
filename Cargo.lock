@@ -160,6 +160,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nirulink-browser"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "nirulink-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nirulink-proto"
 version = "0.2.0"
 dependencies = [

@@ -3,6 +3,7 @@
 //! security notes.
 
 pub mod apps;
+pub mod browser;
 pub mod clipboard;
 pub mod files;
 pub mod handoff;

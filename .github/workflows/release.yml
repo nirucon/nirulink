@@ -17,20 +17,35 @@ jobs:
       - run: cargo fmt --all --check && cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
       # A static binary keeps one artifact valid on Arch, Debian and Void.
-      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - run: cargo build --release --locked --workspace --target x86_64-unknown-linux-musl
       - run: |
-          bin=target/x86_64-unknown-linux-musl/release/nirulink
-          test "$($bin --version)" = "nirulink ${GITHUB_REF_NAME#v}"
-          file $bin | grep -qE 'statically linked|static-pie linked'
+          for name in nirulink nirulink-browser; do
+            bin=target/x86_64-unknown-linux-musl/release/$name
+            test "$($bin --version)" = "$name ${GITHUB_REF_NAME#v}"
+            file $bin | grep -qE 'statically linked|static-pie linked'
+          done
+      # The browser extension, packed and signed with its key (a secret:
+      # the public half in extension/manifest.json pins the id).
+      - env:
+          KEY: ${{ secrets.NIRULINK_EXTENSION_KEY }}
+        run: |
+          test -n "$KEY" || { echo 'the NIRULINK_EXTENSION_KEY secret is missing'; exit 1; }
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/extension-key.pem"
+          mkdir -p dist
+          python3 -I tools/pack-crx.py --key "$RUNNER_TEMP/extension-key.pem" --out dist/nirulink-extension.crx extension/
+          rm -f "$RUNNER_TEMP/extension-key.pem"
       # The checksums are generated here from the published binary.
       - run: |
           mkdir -p dist
-          cp target/x86_64-unknown-linux-musl/release/nirulink dist/
-          cd dist && sha256sum nirulink > SHA256SUMS && cat SHA256SUMS
+          cp target/x86_64-unknown-linux-musl/release/nirulink target/x86_64-unknown-linux-musl/release/nirulink-browser dist/
+          cd dist && sha256sum nirulink nirulink-browser nirulink-extension.crx > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           make_latest: true
           files: |
             dist/nirulink
+            dist/nirulink-browser
+            dist/nirulink-extension.crx
             dist/SHA256SUMS
           generate_release_notes: true

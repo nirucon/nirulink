@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "NIRULINK",
+  "description": "Lets nirux handoff take this browser's windows and tabs to your other NIRUX machine. Talks only to the local nirulink-browser program.",
+  "version": "0.2.0",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzPiFv6gdvBPl0hW347wmcZvw+DF/mSRJoIxD4aDUHxA8bthmZxtNXPZNCcXsvrKbYFzS1KDV+buFXggXbjbUgIJUSwcnR1sIdGYxJFHRN9UcWsfH4S9XmiIWNSTG8jlINyTtc1ptRnsF8Z0MZ9hCXR3g8cEMRne1rehm/H/tHHv8EjmBP1s8aIrK5jW/Gck+AX0gNillsBUEFXCKvG7bAjLGdX7G2gTdgg9g+XMQG5OcR6YFeod/k47m6oiiJECn/ki9PRiqI0Tp+8RaNnQ/Jd4UI3d/RtLI4CA0QLg/k5j0n92maWVrPggJl923XZOX49eZkf66jEyLmtNytAz/zQIDAQAB",
+  "incognito": "not_allowed",
+  "permissions": ["tabs", "nativeMessaging"],
+  "background": { "service_worker": "background.js" }
+}

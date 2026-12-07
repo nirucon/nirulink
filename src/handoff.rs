@@ -1,5 +1,5 @@
-//! `nirulink handoff HOST`: take the session of HOST (layout, app and
-//! clipboard layers).
+//! `nirulink handoff HOST`: take the session of HOST (layout, app,
+//! clipboard, files and browser layers).
 //!
 //! 1. Find HOST through the LocalAPI and check it with `whois` like `serve`
 //!    checks us: same user, untagged, paired.
@@ -14,7 +14,9 @@
 //!    source process (or a program inside it) implements the app contract
 //!    starts with `NIRULINK_RESTORE` naming its state (see
 //!    `nirulink_proto::contract`), so it opens as it was.
-//! 5. Put the clipboard in place, wait for the windows (bounded), tell the
+//! 5. Browsers with the NIRULINK extension: their windows are opened by the
+//!    browser itself, with their tabs, each placed by NIRUWM (`browser`).
+//! 6. Put the clipboard in place, wait for the windows (bounded), tell the
 //!    source DONE with the apps whose state was taken (they pause media
 //!    unless `--keep`), exit 0 (all), 2 (partly) or 1 (nothing).
 //!
@@ -23,6 +25,7 @@
 //! any program starts, and the restore file tells each app where its files
 //! are here (a conflict copy when the local file differs).
 
+use crate::browser;
 use crate::files::{self, Action};
 use crate::index::Index;
 use crate::launch::{self, Gate};
@@ -133,7 +136,7 @@ pub fn parse_args(args: &[String]) -> Result<Options> {
             }
             "--lock-source" | "--back" | "--allow-locked" | "--with-theme" => {
                 return Err(format!(
-                    "{a} is not available yet: this NIRULINK hands off the layout, the apps' content and the clipboard"
+                    "{a} is not available yet: this NIRULINK hands off the layout, the apps' content, their files, browser tabs and the clipboard"
                 )
                 .into())
             }
@@ -183,7 +186,8 @@ pub fn window_category(w: &Window) -> &'static str {
         .command
         .as_ref()
         .and_then(|c| c.first())
-        .map(|p| proto::category(p))
+        // A rewritten process title holds every argument in one string.
+        .map(|p| proto::category(p.split_whitespace().next().unwrap_or(p)))
         .unwrap_or("other");
     if by_program != "other" {
         return by_program;
@@ -193,6 +197,18 @@ pub fn window_category(w: &Window) -> &'static str {
         return by_class;
     }
     proto::category(&w.instance)
+}
+
+/// Chromium-based browsers rewrite their process title, so their
+/// `/proc/PID/cmdline` is one string holding every argument. Such a
+/// command is split at its spaces when it does not name a program as it is.
+fn retitled(argv: &[String], resolve: impl Fn(&str) -> Option<PathBuf>) -> Vec<String> {
+    match argv {
+        [one] if one.contains(' ') && resolve(one).is_none() => {
+            one.split_whitespace().map(str::to_string).collect()
+        }
+        _ => argv.to_vec(),
+    }
 }
 
 /// Map the source's windows onto this machine. `resolve` finds a program.
@@ -231,6 +247,7 @@ pub fn plan(
             });
             continue;
         };
+        let argv = &retitled(argv, &resolve);
         let Some(exe) = resolve(&argv[0]) else {
             let program = argv[0].rsplit('/').next().unwrap_or(&argv[0]).to_string();
             plan.skipped.push(Skipped {
@@ -293,6 +310,45 @@ pub fn plan(
         plan.focus_monitor = Some(map_monitor(source.focused_monitor));
     }
     plan
+}
+
+/// Map each browser's windows onto this machine's screens and workspaces,
+/// the same way as every other window.
+fn map_browsers(
+    source: &Layout,
+    local: &Layout,
+    workspace: Option<u32>,
+    browsers: Vec<browser::Restore>,
+) -> Vec<browser::Restore> {
+    browsers
+        .into_iter()
+        .map(|mut b| {
+            let only = Layout {
+                monitors: source.monitors.clone(),
+                focused_monitor: source.focused_monitor,
+                windows: b
+                    .windows
+                    .iter()
+                    .map(|(_, w)| Window {
+                        command: Some(vec!["browser".into()]),
+                        ..w.clone()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let o = Options {
+                workspace,
+                ..Default::default()
+            };
+            let p = plan(&only, local, &o, &[], |_| Some(PathBuf::from("/")));
+            let mapped = p.launches.into_iter().flat_map(|l| l.windows);
+            for ((_, w), m) in b.windows.iter_mut().zip(mapped) {
+                w.monitor = m.monitor;
+                w.tag = m.tag;
+            }
+            b
+        })
+        .collect()
 }
 
 /// Progress, as text or as JSON lines.
@@ -464,8 +520,16 @@ pub fn run(args: &[String]) -> Result<i32> {
     // 3. Plan against this machine's screens.
     let local_wm = Wm::connect()?;
     let local = local_wm.dump()?;
-    let app_states = snapshot.app_states();
-    let plan = plan(&snapshot.layout, &local, &o, &app_states, launch::resolve);
+    // Browser windows the browser restores itself leave the layout layer.
+    let (layout, browsers, browser_skipped) = browser::split(&snapshot);
+    let app_states: Vec<AppState> = snapshot
+        .app_states()
+        .into_iter()
+        .filter(|a| a.app != "browser")
+        .collect();
+    let mut plan = plan(&layout, &local, &o, &app_states, launch::resolve);
+    plan.skipped.extend(browser_skipped);
+    let browsers = map_browsers(&snapshot.layout, &local, o.workspace, browsers);
     let clip = snapshot
         .clipboard
         .clone()
@@ -521,6 +585,20 @@ pub fn run(args: &[String]) -> Result<i32> {
                 ),
                 serde_json::json!({ "app": "clipboard" }),
             );
+        }
+        for b in &browsers {
+            for (state, w) in &b.windows {
+                r.event(
+                    "would-open",
+                    &format!(
+                        "would open {} on screen {} workspace {}",
+                        browser::label(&b.browser, state),
+                        w.monitor + 1,
+                        w.tag + 1
+                    ),
+                    serde_json::json!({ "browser": b.browser, "tabs": state.tabs.len(), "monitor": w.monitor, "tag": w.tag }),
+                );
+            }
         }
         r.event(
             "done",
@@ -639,7 +717,47 @@ pub fn run(args: &[String]) -> Result<i32> {
         }),
     );
 
-    // 5. Wait for the windows.
+    // 5. Browsers open their own windows, with their tabs.
+    for b in &browsers {
+        let outcome = match browser::restore(&local_wm, b, o.timeout) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                for (state, _) in &b.windows {
+                    skipped.push(Skipped {
+                        what: browser::label(&b.browser, state),
+                        reason: e.to_string(),
+                    });
+                }
+                continue;
+            }
+        };
+        for note in &outcome.notes {
+            r.event("note", note, serde_json::json!({}));
+        }
+        r.event(
+            "browser",
+            &format!(
+                "{}: {} window(s) asked for after {} ms.",
+                if b.browser.is_empty() {
+                    "browser"
+                } else {
+                    &b.browser
+                },
+                outcome.expected.len(),
+                r.ms()
+            ),
+            serde_json::json!({
+                "browser": b.browser,
+                "windows": outcome.expected.len(),
+                "tabs": b.windows.iter().map(|(s, _)| s.tabs.len()).sum::<usize>(),
+                "browser_ms": r.ms(),
+            }),
+        );
+        expected.extend(outcome.expected);
+        skipped.extend(outcome.skipped);
+    }
+
+    // 6. Wait for the windows.
     let deadline = Instant::now() + o.timeout;
     let mut restored: Vec<String> = Vec::new();
     let mut restored_apps: Vec<u32> = Vec::new();
@@ -1105,6 +1223,32 @@ mod tests {
         assert_eq!(
             plan(&source, &local, &o, &apps, installed).launches.len(),
             3
+        );
+    }
+
+    #[test]
+    fn a_rewritten_process_title_still_starts_the_program() {
+        let source = Layout {
+            monitors: vec![monitor(0, 10, 0)],
+            windows: vec![window(
+                Some(&["/usr/bin/helium --user-data-dir=/x --flag"]),
+                "Helium",
+                0,
+                1,
+            )],
+            ..Default::default()
+        };
+        let on_path = |p: &str| (!p.contains(' ')).then(|| PathBuf::from(p));
+        let p = plan(&source, &source, &Options::default(), &[], on_path);
+        assert_eq!(
+            p.launches[0].argv,
+            vec!["/usr/bin/helium", "--user-data-dir=/x", "--flag"]
+        );
+        // A program whose path has a space stays as it is.
+        let spaced = |p: &str| (p == "/opt/my app/run").then(|| PathBuf::from(p));
+        assert_eq!(
+            retitled(&["/opt/my app/run".to_string()], spaced),
+            vec!["/opt/my app/run"]
         );
     }
 

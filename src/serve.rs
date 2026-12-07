@@ -415,6 +415,13 @@ fn hostname() -> String {
         .unwrap_or_default()
 }
 
+/// Does the target want `layer` (`"browser"`, …)? An older target asks
+/// for the layout only and gets only that.
+fn wants(hello: &proto::Hello, layer: &str) -> bool {
+    hello.want.iter().any(|w| w == layer || w == "apps")
+        && proto::wanted(layer, &hello.only, &hello.except)
+}
+
 /// One connection: identity, HELLO, SNAPSHOT, DONE.
 fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -454,7 +461,7 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
     };
     let want = |layer: &str| hello.want.iter().any(|w| w == layer);
     let deadline = Instant::now() + contract::DUMP_DEADLINE;
-    let layout = match Wm::connect().and_then(|wm| wm.dump()) {
+    let mut layout = match Wm::connect().and_then(|wm| wm.dump()) {
         Ok(l) => l,
         Err(e) => {
             let _ = proto::write_frame(&mut stream, &Message::error("no-session", e.to_string()));
@@ -476,12 +483,16 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
         Vec::new()
     };
     let read_clip = want("clipboard") && proto::wanted("clipboard", &hello.only, &hello.except);
-    let (dumps, clip) = apps::dump_all_with(&found, deadline, || {
+    // Meanwhile on this thread: browsers with the NIRULINK extension (asked
+    // even when the target does not want them: their answer is what blanks
+    // the titles of private windows in the layout), then the clipboard.
+    let (dumps, (browsers, clip)) = apps::dump_all_with(&found, deadline, || {
+        let browsers = crate::browser::dump_all(&mut layout);
         if !read_clip {
-            return None;
+            return (browsers, None);
         }
         let filter = clipboard::Filter::load(&trust::config_dir());
-        clipboard::read(&filter, deadline).ok().flatten()
+        (browsers, clipboard::read(&filter, deadline).ok().flatten())
     });
     let dumps: Vec<_> = dumps
         .into_iter()
@@ -490,7 +501,19 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             c == "other" || proto::wanted(c, &hello.only, &hello.except)
         })
         .collect();
-    let app_states = apps::states(&dumps, &layout);
+    let mut app_states = apps::states(&dumps, &layout);
+    let browser_apps = if wants(&hello, "browser") {
+        browsers
+    } else {
+        Vec::new()
+    };
+    let tabs: usize = browser_apps
+        .iter()
+        .filter_map(|a| a["windows"].as_array())
+        .flatten()
+        .filter_map(|w| w["state"]["tabs"].as_array().map(Vec::len))
+        .sum();
+    app_states.extend(browser_apps);
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
     // The files the app layer names: only regular files under ~ (checked
@@ -534,9 +557,14 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
         None => String::new(),
     };
     log(&format!(
-        "sent the session ({windows} window(s), {} app state(s) of {} app(s){clip_note}, protocol {}) to {who_name}",
+        "sent the session ({windows} window(s), {} app state(s) of {} app(s){}{clip_note}, protocol {}) to {who_name}",
         dumps.iter().map(|(_, d)| d.windows.len()).sum::<usize>(),
         found.len(),
+        if tabs > 0 {
+            format!(", {tabs} browser tab(s)")
+        } else {
+            String::new()
+        },
         hello.v.min(proto::VERSION)
     ));
 
@@ -601,6 +629,34 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn layers_are_sent_only_when_wanted() {
+        let hello = |want: &[&str], only: &[&str], except: &[&str]| super::proto::Hello {
+            want: want.iter().map(|s| s.to_string()).collect(),
+            only: only.iter().map(|s| s.to_string()).collect(),
+            except: except.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(!super::wants(&hello(&["layout"], &[], &[]), "browser"));
+        assert!(super::wants(
+            &hello(&["layout", "browser"], &[], &[]),
+            "browser"
+        ));
+        assert!(super::wants(
+            &hello(&["layout", "apps"], &[], &[]),
+            "browser"
+        ));
+        assert!(!super::wants(
+            &hello(&["apps"], &[], &["browser"]),
+            "browser"
+        ));
+        assert!(!super::wants(&hello(&["apps"], &["music"], &[]), "browser"));
+        assert!(super::wants(
+            &hello(&["apps"], &["browser"], &[]),
+            "browser"
+        ));
+    }
+
     #[test]
     fn the_bind_retry_backs_off_to_five_minutes() {
         let mut r = 0;
