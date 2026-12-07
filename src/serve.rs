@@ -516,20 +516,21 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
     app_states.extend(browser_apps);
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
-    // The files the app layer names: only regular files under ~ (checked
-    // by the app layer). A target that wants files gets each with its real
-    // size and sha256 (the index is loaded only here) and may fetch them.
+    // The files the app layer names: only regular files under ~, each with
+    // its real size and sha256 (the index is loaded only here, and keeps
+    // the hashes of unchanged files). Only a target that asks for files may
+    // fetch them.
     let home = files::home();
     let mut paths = apps::checked_paths(&dumps, &home);
     paths.extend(test_paths());
-    let serve_files = want("files");
-    if serve_files && !paths.is_empty() {
+    if !paths.is_empty() {
         let mut index = Index::open();
         for (path, why) in files::complete_paths(&home, &mut paths, &mut index) {
             log(&format!("not offering {path}: {why}"));
         }
         let _ = index.save();
     }
+    let serve_files = want("files");
     let offered = if serve_files {
         paths.clone()
     } else {
@@ -602,7 +603,7 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
                     .filter(|f| f.status == "fetched" || f.status == "conflict")
                     .count();
                 log(&format!(
-                    "handoff to {who_name} done: {} restored, {} skipped{}; {told} app(s) {}",
+                    "handoff to {who_name} done: {} restored, {} skipped{}{}",
                     done.restored.len(),
                     done.skipped.len(),
                     if done.files.is_empty() {
@@ -610,10 +611,10 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
                     } else {
                         format!(", {fetched} of {} file(s) fetched", done.files.len())
                     },
-                    if done.keep {
-                        "told (kept as they were)"
-                    } else {
-                        "told to pause"
+                    match (told, done.keep) {
+                        (0, _) => String::new(),
+                        (n, true) => format!("; {n} app(s) told (kept as they were)"),
+                        (n, false) => format!("; {n} app(s) told to pause"),
                     }
                 ));
                 break;

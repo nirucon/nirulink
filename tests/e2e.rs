@@ -197,6 +197,25 @@ fn proc_status(pid: u32, key: &str) -> u64 {
         .unwrap()
 }
 
+/// The serve budget: under 3 MB RSS for the released static (musl)
+/// binary. A glibc build maps some 1.5 MB more of shared libraries, so
+/// there only the heap is held to the budget (under 1 MB).
+fn rss_budget(pid: u32) {
+    let (rss, anon, file) = (
+        proc_status(pid, "VmRSS"),
+        proc_status(pid, "RssAnon"),
+        proc_status(pid, "RssFile"),
+    );
+    println!("  serve RSS {rss} kB (anon {anon} kB, file {file} kB)");
+    if cfg!(debug_assertions) {
+        return;
+    }
+    assert!(anon < 1024, "serve keeps {anon} kB of heap");
+    if cfg!(target_env = "musl") {
+        assert!(rss < 3 * 1024, "serve RSS {rss} kB is over 3 MB");
+    }
+}
+
 #[test]
 #[ignore = "needs Xvfb, xterm and NIRUWM_BIN (NIRUWM 0.39 or later)"]
 fn a_session_moves_between_two_displays() {
@@ -291,9 +310,7 @@ fn a_session_moves_between_two_displays() {
         after - before
     );
     assert_eq!(after - before, 0, "serve woke up while idle");
-    if !cfg!(debug_assertions) {
-        assert!(rss < 3 * 1024, "serve RSS {rss} kB is over 3 MB");
-    }
+    rss_budget(serve_pid);
 
     let handoff = |extra: &[&str]| {
         let mut args = vec!["handoff", "source", "--json"];
@@ -360,9 +377,7 @@ fn a_session_moves_between_two_displays() {
     });
     let rss = proc_status(serve_pid, "VmRSS");
     println!("serve after a handoff: RSS {rss} kB");
-    if !cfg!(debug_assertions) {
-        assert!(rss < 3 * 1024, "serve RSS {rss} kB is over 3 MB");
-    }
+    rss_budget(serve_pid);
     // The source is left as it was.
     assert_eq!(u32s(&source.c, source.root, "_NET_CLIENT_LIST").len(), 2);
     wait("serve logged the end", 10, || {

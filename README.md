@@ -12,20 +12,25 @@ windows at their place, the workspaces shown and the window focused as they
 were on `void3`. Nothing has to happen on `void3` first: it only needs to be
 online with a running NIRUX session.
 
-Phases 1 and 3 of the handoff design are here: the **layout layer** and
-**files**. Programs are started again from their command lines and placed by
-NIRUWM. Files that the apps name (a note, a document) come along: the target
-fetches only those it does not have in the same version, and never
-overwrites one of its own. The content of the programs (the song and
-position, the terminal folder, browser tabs) follows through a per-app
-contract.
-Phase 1 of the handoff design is the **layout layer**: programs are started
-again from their command lines and placed by NIRUWM. Phase 4 adds the
-**browser**: Helium's windows come back with their tabs (pinned tabs, tab
-groups and the active tab included), through a small extension and its
-native-messaging host, `nirulink-browser` (see [Browser](#browser)). The
-content of other programs (the song and position, the terminal folder, the
-open notes) follows through the per-app contract.
+Version 0.2.0 carries every layer of the handoff design in one handoff
+(the options `--lock-source`, `--back`, `--allow-locked` and `--with-theme`
+come later):
+
+- the **layout**: programs are started again from their command lines and
+  placed by NIRUWM;
+- the **content** of the apps that implement the app contract (the song at
+  its second, the terminal's folder, the open note) and the **clipboard**,
+  through a secret filter;
+- **files** the apps name (a song, a note, a document): the target fetches
+  only those it does not have in the same version and never overwrites one
+  of its own; the app then opens the copy that came over;
+- the **browser**: Helium's windows come back with their tabs (pinned tabs,
+  tab groups and the active tab included), through a small extension and
+  its native-messaging host, `nirulink-browser` (see [Browser](#browser)).
+
+On the target the order is: the files are checked and fetched, then the
+windows are planned, then the programs start (each with its content), then
+the clipboard is set and the browser opens its windows.
 
 ## Commands
 
@@ -81,6 +86,10 @@ browser, documents, presentations, clipboard, other.
   `~/.config/nirulink/config`: `clipboard = off`, `clipboard_image = off`,
   `clipboard_max_kib = 1024`, `clipboard_entropy = 3.5` (or `off`),
   `clipboard_deny = word, word`. The target sets it with `xclip` (or `xsel`).
+- **Files** the apps name, fetched before any program starts (see
+  [Files](#files)).
+- **Browser windows and tabs** of Helium with the NIRULINK extension (see
+  [Browser](#browser)).
 
 ## The app contract
 
@@ -104,8 +113,23 @@ library and `serde_json`; apps copy it or depend on the crate):
   first frame. `handoff.restore` over the socket exists for running apps.
 
 File references in a dump are `~`-relative; `serve` passes on only regular
-files whose real place is under `~` (size filled in, at most 4096), for the
-files layer.
+files whose real place is under `~` (at most 4096), each with its size and
+sha256 for the files layer. On the target the restore file's `files` maps
+each such path to where the file is here (its own place, or a copy in the
+handoff folder, see [Files](#files)); an app calls `Restore::path(p)` and
+opens what it returns. NPLAY does so for its tracks.
+
+The browser is the one app that does not use this generic dispatch: its
+host is not the process that owns the windows (the browser starts it for the
+extension), it can never read `NIRULINK_RESTORE` (a browser does not pass
+its environment to an extension), its windows are opened by the running
+browser one by one rather than by a relaunched program, and `serve` must ask
+it even when the target did not ask for the browser (its answer is what
+blanks the titles of private windows). So it keeps its own socket,
+`$XDG_RUNTIME_DIR/nirulink-browser/<browser pid>.sock`, named by the
+browser's process id, and its own entries in the snapshot's `apps`
+(`"app": "browser"`), while speaking the same frames and the same
+`handoff.dump`/`handoff.restore` names.
 
 ## How it works
 
@@ -117,14 +141,21 @@ nirulink handoff void3
                                               whois(othala) through the LocalAPI
   HELLO  ─────────────────────────────────►
                                               session-dump from NIRUWM
+                                              app states (contract apps, in
+                                              parallel), browsers, clipboard,
+                                              named files (size, sha256)
   ◄─────────────────────────────── SNAPSHOT
   compare the named files (sha256)
   GET the missing or different ones ──────►
   ◄──────────────── FILE_START, zstd data frames, FILE_END (4 at once)
-  fork each program behind a gate,
+  fork each program behind a gate
+  (NIRULINK_RESTORE: its state, where
+  its files are here),
   one NIRUWM placement per window,
-  open the gate
-  DONE  ──────────────────────────────────►   logged
+  open the gate; the clipboard is set;
+  the browser opens its windows
+  DONE  ──────────────────────────────────►   the restored apps hear it
+                                              (media pauses unless --keep)
 ```
 
 - Frames are a `u32` big-endian length and JSON (`nirulink-proto`, a small
@@ -140,12 +171,26 @@ nirulink handoff void3
   let through at once. A window cannot map before its placement exists, so it
   opens in place without a move or flicker.
 
-Measured on othala with two private Xvfb displays and two xterms (release
-build, three runs): snapshot received under 1 ms after the command, programs
-started and placements in after 1 ms, both windows mapped and placed after
-38 to 48 ms (including xterm start). `serve` idles with 0 wakeups. The
-released static (musl) binary is 0.99 MB and `serve` takes 0.96 MB RSS; a
-glibc build takes 2.5 MB (2.8 MB after a handoff).
+Measured on othala (Xeon W-1250, other builds running) with two private
+Xvfb displays, release builds:
+
+| | 0.1.0 | 0.2.0 |
+|---|---|---|
+| `nirulink`, static (musl) | 0.99 MB | 1.70 MB (zstd 0.37, content, browser) |
+| `nirulink`, glibc build | | 1.58 MB |
+| `nirulink-browser`, static / glibc | | 0.68 / 0.58 MB |
+| `serve` idle wakeups | 0 | 0 |
+| `serve` RSS idle, static | 0.96 MB | 1.2 MB (1.3 MB after a handoff, 1.4 MB after 192 MiB of files) |
+| `serve` RSS idle, glibc | 2.5 MB | 2.7 MB (3.1 MB after a handoff, of which 0.2 MB heap) |
+| layout handoff, two xterms: windows placed / all mapped | 1 / 38 to 48 ms | 1 / 39 to 43 ms |
+
+One handoff with every layer (`tests/combined_e2e.rs`: two NIRUTERMs, one
+running NPLAY on a local file, a changed copy of that file on the target,
+Helium with three tabs not yet running on the target): snapshot 5 to 8 ms,
+the file checked and fetched in under 10 ms, programs started and placements
+in after 8 to 11 ms, the browser asked after 1.0 s (that includes starting
+Helium), every window mapped after 1.0 s. NPLAY plays on at the second the
+source paused at (31.7 s against 31.9 s), from the conflict copy.
 
 ### Files
 
@@ -212,11 +257,18 @@ A handoff copies a session from one machine to another, so the bar is high.
 - **ACL (defence in depth, in the tailnet policy):** allow
   `autogroup:member` to `autogroup:self:47832` only. Servers (`tag:server`)
   and kiosks (`tag:kiosk`) are tagged and can be neither source nor target.
-- **What is sent (this version):** the window layout as NIRUWM describes it:
-  screens and workspaces, and for each program window its class, instance,
-  title, process id, command line, executable path, `.desktop` id, workspace,
-  floating state and rectangle. Window titles and command lines can contain
-  file names or URLs.
+- **What is sent:** the window layout as NIRUWM describes it: screens and
+  workspaces, and for each program window its class, instance, title,
+  process id, command line, executable path, `.desktop` id, workspace,
+  floating state and rectangle (window titles and command lines can contain
+  file names or URLs). The state of contract apps as each app chooses it
+  (NPLAY: the tracks by their stable ids, never an authenticated stream or
+  cover URL; NIRUTERM: the folder and a tmux session name; NIRUNOTE: the
+  note and cursor). The clipboard after the secret filter. With the browser
+  extension: for each browser window its state, position and size, and for
+  each tab its address, title, pinned, active and group (see
+  [Browser](#browser)). The target asks for each layer; `--only` and
+  `--except` leave categories out on the source already.
 - **Files:** only files the snapshot names, and only these: regular files
   under the home folder, by a clean `~/` path (no `.`, `..` or empty parts,
   no control characters). Symlinks are resolved and the result must still
@@ -226,20 +278,16 @@ A handoff copies a session from one machine to another, so the bar is high.
   folders are refused without being opened for reading. A GET for anything
   else is answered "not in the snapshot". At most 200 MB per handoff by
   default (`--max-size`), never more than 4 GB.
-- **What is never sent:** window contents, terminal scrollback, clipboard,
-  environment variables, keys or passwords, and no file the snapshot does
-  not name. The target starts the
-  file names or URLs. With the browser extension: for each browser window its
-  state, position and size, and for each tab its address, title, pinned,
-  active and group (see [Browser](#browser)).
-- **What is never sent:** window contents, terminal scrollback, clipboard,
-  files, environment variables, keys or passwords; from the browser no
-  cookies, history, form data, page content, and nothing of a private
-  (incognito) window, not even its title. The target starts the
-  command lines it receives, only for programs that are installed on the
-  target (a program is never fetched), with the target user's own rights, in
-  `$HOME`, so a trusted peer can start any installed program here. That is
-  the point of pairing: only pair machines you own.
+- **What is never sent:** window contents, terminal scrollback, a clipboard
+  the filter holds back (only the kind of secret is named, in the log),
+  environment variables, keys or passwords, no file the snapshot does not
+  name; from the browser no cookies, history, form data, page content, and
+  nothing of a private (incognito) window, not even its title.
+- **What the target runs:** the command lines it receives, only for
+  programs that are installed on the target (a program is never fetched),
+  with the target user's own rights, in `$HOME`, so a trusted peer can start
+  any installed program here. That is the point of pairing: only pair
+  machines you own.
 
 ### Threat note
 
@@ -254,11 +302,13 @@ A handoff copies a session from one machine to another, so the bar is high.
 | A hostile paired source sends files | Only the paths its snapshot named, each at most its announced size, which must fit the cap; the sha256 must match the snapshot. Nothing is overwritten (rename without replace), nothing lands at a hidden path such as `~/.bashrc` or `~/.ssh/authorized_keys` (those go to the handoff folder), set-id bits and group or other write are dropped. Such a peer can already start installed programs here (the layout layer), so these rules keep planted dot files and mistakes out rather than add a wall. |
 | A lying or broken source stream | A file never grows past its announced size; the zstd window is capped at 4 MiB and at most four streams are open; compressed bytes are bounded too. The file fails, its partial copy is removed, the other files and the handoff go on. |
 | A hostile paired target asks for files | It gets only what the source's own snapshot listed, after the same checks; `/etc/passwd`, `~/../x` or a symlink out of `~` are refused. |
-| The test overrides | `NIRULINK_TEST_BIND` and `NIRULINK_TEST_PEER` take loopback addresses only, and a real tailscaled answers `whois` for loopback with "unknown", so they let nobody in. `NIRULINK_TEST_PATHS` (extra snapshot paths) works only with the loopback bind, and its paths pass the same checks. |
 | A web page or another extension talks to the host | The host's manifest allows only the NIRULINK extension's id (pinned by its key); the host also checks the origin it is started with. The extension has no content scripts and accepts no outside messages. |
 | Another local user or program reaches the host's socket | It lives in `$XDG_RUNTIME_DIR/nirulink-browser` (0700, the socket 0600) and the host checks the peer's uid. Programs of the same user can already read the browser profile. |
 | A paired peer sends hostile tab data | Only `http`, `https` and `file` addresses are opened, without user names or passwords in them; counts and sizes are capped; the extension only opens tabs, it never runs anything. |
-| The test overrides | `NIRULINK_TEST_BIND` and `NIRULINK_TEST_PEER` take loopback addresses only, and a real tailscaled answers `whois` for loopback with "unknown", so they let nobody in. |
+| A secret on the source's clipboard | The secret filter holds it back (password manager hint, private keys, token formats, `password=`, high-entropy words); the log names the kind only. `clipboard = off` turns the layer off. |
+| A paired peer sends a hostile app state | The state goes only to the app it names, through a private file (0600, in a 0700 folder, read once, at most 120 s old, checked to be ours); each app validates its own state, and file paths in it resolve through `Restore::path` to `~` or the files layer's copy. |
+| Another local program plants a restore file or answers as an app | The restore folder and the app sockets are 0700/0600 in `$XDG_RUNTIME_DIR`; `take_restore` reads only a regular file of our uid in that folder. Programs of the same user are trusted as they are anyway. |
+| The test overrides | `NIRULINK_TEST_BIND` and `NIRULINK_TEST_PEER` take loopback addresses only, and a real tailscaled answers `whois` for loopback with "unknown", so they let nobody in. `NIRULINK_TEST_PATHS` (extra snapshot paths) works only with the loopback bind, and its paths pass the same checks. |
 
 ## Browser
 
@@ -375,16 +425,23 @@ The release workflow packs it from the `NIRULINK_EXTENSION_KEY` secret.
 ## Building and tests
 
 ```sh
-cargo build --release
-cargo build --release --target x86_64-unknown-linux-musl   # what a release ships
-cargo test --workspace                    # protocol, whois decision table, pairing CLI
-NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e --test files_e2e -- --ignored
-cargo test --workspace                    # protocol, whois decision table, pairing CLI, browser contract
-NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e -- --ignored
 cargo build --release --workspace
-cargo test --release -p nirulink-browser --test helium -- --ignored            # needs Helium
-NIRUWM_BIN=/path/to/niruwm cargo test --release --test browser_e2e -- --ignored # needs Helium
+cargo build --release --workspace --target x86_64-unknown-linux-musl   # what a release ships
+cargo test --workspace      # protocol, contract, files, clipboard filter, whois table, pairing CLI, browser contract
+# The layout and files layers (in CI too):
+NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e --test files_e2e -- --ignored \
+    a_session_moves_between_two_displays files_follow_a_handoff
+# Local only: they need NIRUTERM 0.4, NPLAY 2.1, mpv, ffmpeg, xclip and Helium.
+NIRUWM_BIN=… NIRUTERM_BIN=… NPLAY_BIN=… cargo test --release --test e2e content_moves -- --ignored
+NIRUWM_BIN=… cargo test --release --test browser_e2e -- --ignored
+cargo test --release -p nirulink-browser --test helium -- --ignored
+NIRUWM_BIN=… NIRUTERM_BIN=… NPLAY_BIN=… cargo test --release --test combined_e2e -- --ignored
 ```
+
+The serve budget (under 3 MB RSS) holds for the static binary; the tests
+check it there (`--target x86_64-unknown-linux-musl`) and hold a glibc build
+to its heap (under 1 MB), since glibc maps some 1.5 MB more of shared
+libraries.
 
 The browser tests run real Helium (`/opt/helium/helium`, or
 `NIRULINK_HELIUM`) in throwaway profiles (a temporary HOME, `--user-data-dir`
@@ -406,14 +463,18 @@ placed all of them after 0.47 to 0.74 s with Helium running on the target,
 and after 1.5 to 2.4 s when the handoff had to start it (othala under the
 load of other builds).
 
-The end-to-end test runs two private Xvfb displays (`:102` and `:103`, or
-`NIRULINK_E2E_DISPLAYS`), each with its own NIRUWM 0.39 or later, a fake
-LocalAPI on a Unix socket, `serve` on 127.0.0.1 and `handoff` on the other
-display, and checks workspaces, rectangles, shown workspace, focus, idle
-wakeups, RSS and the refusals. `files_e2e` (displays `:104` and `:105`)
-moves a set of files with separate homes (some present, some changed, some
-new, one over the cap, and hostile paths), measures the throughput and
-checks that an idle serve stays small and asleep.
+The end-to-end tests run two private Xvfb displays (`NIRULINK_E2E_DISPLAYS`
+and `NIRULINK_E2E_CONTENT_DISPLAYS` pick them), each with its own NIRUWM
+0.39 or later, a fake LocalAPI on a Unix socket, `serve` on 127.0.0.1 and
+`handoff` on the other display. The layout test checks workspaces,
+rectangles, shown workspace, focus, idle wakeups, RSS and the refusals.
+`files_e2e` moves a set of files with separate homes (some present, some
+changed, some new, one over the cap, and hostile paths), measures the
+throughput and checks that an idle serve stays small and asleep. The content
+test moves NPLAY at its second, NIRUTERM's folders and the clipboard, and
+keeps a secret on the clipboard at home. `combined_e2e` runs one handoff
+with every layer and checks that NPLAY plays the conflict copy of its
+changed file.
 
 ## Licence
 

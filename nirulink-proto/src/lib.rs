@@ -74,8 +74,9 @@ pub enum Message {
 #[serde(default)]
 pub struct Hello {
     pub v: u32,
-    /// Layers wanted: `"layout"`, `"apps"`, `"clipboard"` (and later
-    /// `"files"`). A source sends only what is asked for.
+    /// Layers wanted: `"layout"`, `"apps"`, `"clipboard"`, `"files"`,
+    /// `"browser"`. A source sends only what is asked for (a 0.1.0 target
+    /// asks for the layout only).
     pub want: Vec<String>,
     /// Categories to include or leave out ([`category`]).
     pub only: Vec<String>,
@@ -92,12 +93,13 @@ pub struct Snapshot {
     pub v: u32,
     pub source: SourceInfo,
     pub layout: Layout,
-    /// App-layer state: one [`AppState`] per window of a contract app.
-    /// Kept as raw values so one odd entry cannot spoil the snapshot; read
-    /// them with [`Snapshot::app_states`].
+    /// App-layer state: one [`AppState`] per window of a contract app, and
+    /// one [`browser::BrowserApp`] (`"app": "browser"`) per browser with the
+    /// extension. Kept as raw values so one odd entry cannot spoil the
+    /// snapshot; read them with [`Snapshot::app_states`].
     pub apps: Vec<serde_json::Value>,
-    /// Files the app layer refers to, `~`-relative. `sha256` is filled by
-    /// the files layer; this version sends path and size.
+    /// Files the app layer refers to, `~`-relative, each with its size and
+    /// sha256 (empty for a file too large to hash).
     pub paths: Vec<PathEntry>,
     /// The source's clipboard, after the secret filter (optional, newer
     /// sources only).
