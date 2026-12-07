@@ -1,0 +1,6 @@
+# zstd is used at level 1 only (files::ZSTD_LEVEL), which needs only its
+# "fast" block compressor. Leaving the others out keeps 170 KB out of the
+# binary; a higher level would quietly fall back to "fast", so change both
+# together. Decompression is unaffected (any zstd stream decodes).
+[env]
+CFLAGS = "-DZSTD_EXCLUDE_DFAST_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTLAZY2_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR"

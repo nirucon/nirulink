@@ -33,7 +33,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y xvfb xterm xfonts-base
       - run: git clone --depth 1 https://github.com/nirucon/niruwm /tmp/niruwm
       - run: cargo build --release --locked --manifest-path /tmp/niruwm/Cargo.toml --bin niruwm
-      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e -- --ignored --nocapture 2>&1 | tee e2e.log
+      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e --test files_e2e -- --ignored --nocapture 2>&1 | tee e2e.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: failure()
