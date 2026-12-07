@@ -7,6 +7,14 @@
 //! [`Message::Unknown`], so an older peer can talk to a newer one; `v` in
 //! [`Hello`] and [`Snapshot`] says which version each side speaks.
 //!
+//! Files (protocol addition "files", version [`FILES_VERSION`], optional):
+//! a source that offers them says so in [`Snapshot::files`]; the target may
+//! then send one [`Get`] for paths of the snapshot. The source answers each
+//! with [`FileStart`], the file as one raw zstd stream cut into data frames
+//! (see [`Frame`]), and [`FileEnd`]; several files are interleaved. A
+//! [`FilesDone`] ends the answer. A peer without files never sends or asks
+//! for any of this, so phase-1 peers keep working.
+//!
 //! The crate has no I/O policy of its own for the machine-to-machine side
 //! (no sockets, no threads). The app contract, which apps implement without
 //! the daemon, is in [`contract`]: one self-contained file apps may copy.
@@ -25,6 +33,12 @@ pub const PORT: u16 = 47832;
 pub const MAX_FRAME: usize = 16 << 20;
 /// The largest HELLO a server reads before the identity is settled.
 pub const MAX_HELLO: usize = 64 << 10;
+/// The version of the "files" addition (0: not offered).
+pub const FILES_VERSION: u32 = 1;
+/// The first body byte of a data frame. A JSON body never starts with it.
+pub const DATA_MARK: u8 = 0;
+/// Bytes before the payload in a data frame body: the mark and the file id.
+pub const DATA_HEADER: usize = 5;
 
 /// One message between target (the machine you sit at) and source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +52,14 @@ pub enum Message {
     Done(Done),
     /// Either way: the request cannot be served.
     Error(ErrorMsg),
+    /// Target to source: send these files of the snapshot ("files" v1).
+    Get(Get),
+    /// Source to target: a file's data follows in data frames.
+    FileStart(FileStart),
+    /// Source to target: a file is complete, or it failed.
+    FileEnd(FileEnd),
+    /// Source to target: every file of the [`Get`] has been answered.
+    FilesDone(FilesDone),
     /// A message this version does not know.
     #[serde(other)]
     Unknown,
@@ -77,6 +99,9 @@ pub struct Snapshot {
     /// sources only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clipboard: Option<Box<Clipboard>>,
+    /// The "files" version the source serves ([`FILES_VERSION`]); 0 or
+    /// absent: it serves none (a phase-1 source).
+    pub files: u32,
 }
 
 impl Snapshot {
@@ -314,6 +339,86 @@ pub struct Done {
     /// these get `handoff.done` (and pause, unless `keep`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored_apps: Vec<u32>,
+    /// What became of each file of the snapshot ("files" v1, optional).
+    pub files: Vec<FileResult>,
+}
+
+/// The fate of one file of the snapshot on the target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileResult {
+    /// As the snapshot named it (`~/…`).
+    pub path: String,
+    /// `same` (already there), `fetched` (written at its own place),
+    /// `conflict` (written to the handoff folder, the original kept),
+    /// `skipped` or `failed`.
+    pub status: String,
+    /// Where the app finds the file on the target, `~`-relative; empty when
+    /// it is not there.
+    pub location: String,
+    pub reason: String,
+}
+
+/// Target to source: the files wanted, each with an id for the stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Get {
+    pub v: u32,
+    /// The most uncompressed bytes the target accepts in all.
+    pub max_bytes: u64,
+    pub files: Vec<GetFile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GetFile {
+    pub id: u32,
+    /// A path of the snapshot, as it was named there.
+    pub path: String,
+}
+
+/// A file's data follows: `size` bytes once decompressed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileStart {
+    pub id: u32,
+    pub path: String,
+    pub size: u64,
+    /// Permission bits (`0o777` at most).
+    pub mode: u32,
+    /// Modification time, seconds and nanoseconds since the epoch.
+    pub mtime: i64,
+    pub mtime_nsec: u32,
+    /// `zstd`.
+    pub compression: String,
+}
+
+/// The end of a file: `ok`, or why it could not be sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileEnd {
+    pub id: u32,
+    pub ok: bool,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesDone {
+    pub v: u32,
+}
+
+/// One frame of either kind: a message, or file data. One lives at a time,
+/// so the size difference of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Frame {
+    Message(Message),
+    /// A piece of the zstd stream of file `id`.
+    Data {
+        id: u32,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +466,60 @@ pub fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
 pub fn write_frame<W: Write, T: Serialize>(w: &mut W, value: &T) -> io::Result<()> {
     w.write_all(&encode(value)?)?;
     w.flush()
+}
+
+/// The 9 bytes in front of a data payload: the frame length, [`DATA_MARK`]
+/// and the file id. The body is the mark, the id and the payload.
+pub fn data_header(id: u32, payload: usize) -> io::Result<[u8; 4 + DATA_HEADER]> {
+    let len = DATA_HEADER + payload;
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut h = [0u8; 4 + DATA_HEADER];
+    h[..4].copy_from_slice(&(len as u32).to_be_bytes());
+    h[4] = DATA_MARK;
+    h[5..].copy_from_slice(&id.to_be_bytes());
+    Ok(h)
+}
+
+/// Write one data frame.
+pub fn write_data<W: Write>(w: &mut W, id: u32, payload: &[u8]) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(4 + DATA_HEADER + payload.len());
+    frame.extend_from_slice(&data_header(id, payload.len())?);
+    frame.extend_from_slice(payload);
+    w.write_all(&frame)
+}
+
+/// Read one frame of either kind, of at most `max` bytes.
+pub fn read_any<R: Read>(r: &mut R, max: usize) -> io::Result<Frame> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max.min(MAX_FRAME) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame of {len} bytes is over the limit of {max}"),
+        ));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    if body.first() == Some(&DATA_MARK) {
+        if body.len() < DATA_HEADER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short data frame",
+            ));
+        }
+        let id = u32::from_be_bytes(body[1..DATA_HEADER].try_into().unwrap());
+        body.drain(..DATA_HEADER);
+        return Ok(Frame::Data { id, data: body });
+    }
+    serde_json::from_slice(&body)
+        .map(Frame::Message)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Read one frame of at most `max` bytes and decode it.
@@ -469,6 +628,7 @@ mod tests {
                     sha256: "ab".into(),
                     size: 3,
                 }],
+                files: FILES_VERSION,
             }),
             Message::Done(Done {
                 v: VERSION,
@@ -480,8 +640,37 @@ mod tests {
                 keep: true,
                 lock_source: false,
                 restored_apps: vec![7],
+                files: vec![FileResult {
+                    path: "~/x.md".into(),
+                    status: "conflict".into(),
+                    location: "~/Downloads/handoff/void3/x.md".into(),
+                    reason: String::new(),
+                }],
             }),
             Message::error("busy", "try again"),
+            Message::Get(Get {
+                v: FILES_VERSION,
+                max_bytes: 200 << 20,
+                files: vec![GetFile {
+                    id: 1,
+                    path: "~/x.md".into(),
+                }],
+            }),
+            Message::FileStart(FileStart {
+                id: 1,
+                path: "~/x.md".into(),
+                size: 3,
+                mode: 0o644,
+                mtime: 1_700_000_000,
+                mtime_nsec: 5,
+                compression: "zstd".into(),
+            }),
+            Message::FileEnd(FileEnd {
+                id: 1,
+                ok: false,
+                error: "gone".into(),
+            }),
+            Message::FilesDone(FilesDone { v: 1 }),
         ];
         for m in &messages {
             assert_eq!(&round_trip(m), m);
@@ -598,6 +787,42 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert!(base64_decode("a$b").is_none());
+    }
+
+    #[test]
+    fn data_frames_and_messages_share_one_stream() {
+        let mut stream = Vec::new();
+        write_frame(&mut stream, &Message::FilesDone(FilesDone { v: 1 })).unwrap();
+        write_data(&mut stream, 7, b"\x28\xb5\x2f\xfd").unwrap();
+        write_data(&mut stream, 8, b"").unwrap();
+        let mut r = &stream[..];
+        assert_eq!(
+            read_any(&mut r, MAX_FRAME).unwrap(),
+            Frame::Message(Message::FilesDone(FilesDone { v: 1 }))
+        );
+        assert_eq!(
+            read_any(&mut r, MAX_FRAME).unwrap(),
+            Frame::Data {
+                id: 7,
+                data: b"\x28\xb5\x2f\xfd".to_vec()
+            }
+        );
+        assert_eq!(
+            read_any(&mut r, MAX_FRAME).unwrap(),
+            Frame::Data {
+                id: 8,
+                data: vec![]
+            }
+        );
+        assert!(r.is_empty());
+        // A data frame shorter than its header is an error, not a panic.
+        let short = [0u8, 0, 0, 2, DATA_MARK, 1];
+        assert!(read_any(&mut &short[..], MAX_FRAME).is_err());
+        // A phase-1 snapshot (no "files") reads as files 0.
+        let s: Snapshot = serde_json::from_str(r#"{"v":1}"#).unwrap();
+        assert_eq!(s.files, 0);
+        let d: Done = serde_json::from_str(r#"{"v":1,"restored":["a"]}"#).unwrap();
+        assert!(d.files.is_empty());
     }
 
     #[test]

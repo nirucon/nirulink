@@ -17,9 +17,15 @@ serde_json = "1"
 x11rb = "0.13"
 libc = "0.2"
 sha2 = "0.10"
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+# Hashing and (de)compression are the hot loops of a file transfer; the rest
+# stays small.
+[profile.release.package.sha2]
+opt-level = 3

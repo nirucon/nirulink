@@ -4,7 +4,9 @@
 
 pub mod apps;
 pub mod clipboard;
+pub mod files;
 pub mod handoff;
+pub mod index;
 pub mod launch;
 pub mod localapi;
 pub mod net;

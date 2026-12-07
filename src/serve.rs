@@ -10,6 +10,8 @@
 //! machine's Tailscale addresses. Every connection is checked with `whois`
 //! before a byte of the session leaves (see `trust::decide`).
 
+use crate::files;
+use crate::index::Index;
 use crate::trust::{self, Trusted};
 use crate::wm::Wm;
 use crate::Result;
@@ -28,6 +30,8 @@ const MAX_WORKERS: usize = 2;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the target may take to restore before it reports DONE.
 const DONE_TIMEOUT: Duration = Duration::from_secs(90);
+/// The largest GET (a list of paths) the source reads.
+const MAX_GET: usize = 1 << 20;
 
 fn log(msg: &str) {
     eprintln!("nirulink: {msg}");
@@ -211,6 +215,13 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     // First of all, so a SIGHUP from `nirulink trust` can never end us.
     let hup = Hup::new()?;
+    // glibc: one heap for all threads, so what a handoff's threads freed
+    // can be given back (see release_memory). musl needs nothing.
+    #[cfg(target_env = "gnu")]
+    // SAFETY: plain allocator setting, before any thread exists.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
     // The session's X connection: when it closes, the session is over.
     let (x, _) = x11rb::connect(None).map_err(|e| format!("no X display ({e})"))?;
     let x_fd = x.stream().as_raw_fd();
@@ -354,12 +365,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                         if let Err(e) = serve_one(stream, peer) {
                             log(&format!("{peer}: {e}"));
                         }
-                        // Give the handoff's memory back: serve idles small.
-                        #[cfg(target_env = "gnu")]
-                        // SAFETY: plain call; glibc trims its own heaps.
-                        unsafe {
-                            libc::malloc_trim(0);
-                        }
+                        release_memory();
                         count.fetch_sub(1, Ordering::SeqCst);
                     });
                 if spawned.is_err() {
@@ -367,6 +373,39 @@ pub fn run(args: &[String]) -> Result<i32> {
                 }
             }
         }
+    }
+}
+
+/// Tests only: extra snapshot paths, one `~/…` per line, from the file
+/// named by `NIRULINK_TEST_PATHS`, read for each connection. Honoured only
+/// with the loopback test bind, like the other overrides; the paths go
+/// through the same checks as an app's.
+fn test_paths() -> Vec<proto::PathEntry> {
+    if std::env::var_os("NIRULINK_TEST_BIND").is_none() {
+        return Vec::new();
+    }
+    let Some(file) = std::env::var_os("NIRULINK_TEST_PATHS") else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| proto::PathEntry {
+            path: l.to_string(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Give the memory of a finished handoff (zstd contexts, the index, the
+/// sender threads' heaps) back to the system, so an idle serve stays small.
+/// musl does this by itself; glibc keeps freed arenas until asked.
+fn release_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: plain allocator call, safe from any thread.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -451,13 +490,28 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             c == "other" || proto::wanted(c, &hello.only, &hello.except)
         })
         .collect();
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let paths = home
-        .map(|h| apps::checked_paths(&dumps, &h))
-        .unwrap_or_default();
     let app_states = apps::states(&dumps, &layout);
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
+    // The files the app layer names: only regular files under ~ (checked
+    // by the app layer). A target that wants files gets each with its real
+    // size and sha256 (the index is loaded only here) and may fetch them.
+    let home = files::home();
+    let mut paths = apps::checked_paths(&dumps, &home);
+    paths.extend(test_paths());
+    let serve_files = want("files");
+    if serve_files && !paths.is_empty() {
+        let mut index = Index::open();
+        for (path, why) in files::complete_paths(&home, &mut paths, &mut index) {
+            log(&format!("not offering {path}: {why}"));
+        }
+        let _ = index.save();
+    }
+    let offered = if serve_files {
+        paths.clone()
+    } else {
+        Vec::new()
+    };
     let snapshot = Snapshot {
         v: proto::VERSION,
         source: SourceInfo {
@@ -470,6 +524,7 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
         apps: app_states,
         paths,
         clipboard: clip.clone().map(Box::new),
+        files: if serve_files { proto::FILES_VERSION } else { 0 },
     };
     proto::write_frame(&mut stream, &Message::Snapshot(snapshot))?;
     let clip_note = match &clip {
@@ -486,24 +541,60 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
     ));
 
     stream.set_read_timeout(Some(DONE_TIMEOUT))?;
-    match proto::read_frame::<_, Message>(&mut stream, proto::MAX_HELLO) {
-        Ok(Message::Done(done)) => {
-            // Source side-effects: the apps whose state the target took
-            // hear it; media pauses unless the user said --keep. Nothing is
-            // ever closed here.
-            let told = apps::done(&found, &done.restored_apps, &peer_id.name, !done.keep);
-            log(&format!(
-                "handoff to {who_name} done: {} restored, {} skipped; {told} app(s) {}",
-                done.restored.len(),
-                done.skipped.len(),
-                if done.keep {
-                    "told (kept as they were)"
-                } else {
-                    "told to pause"
+    // At most one GET (files), then DONE.
+    let mut get_served = false;
+    loop {
+        match proto::read_frame::<_, Message>(&mut stream, MAX_GET) {
+            Ok(Message::Get(get)) if serve_files && !get_served => {
+                get_served = true;
+                let t = std::time::Instant::now();
+                match files::serve_get(&stream, &get, &offered, &home) {
+                    Ok(st) => log(&format!(
+                        "sent {} file(s) to {who_name} ({} bytes, {} on the wire, {} refused) in {} ms",
+                        st.sent,
+                        st.bytes,
+                        st.wire,
+                        st.refused,
+                        t.elapsed().as_millis()
+                    )),
+                    Err(e) => {
+                        log(&format!("sending files to {who_name} failed: {e}"));
+                        return Ok(());
+                    }
                 }
-            ));
+            }
+            Ok(Message::Done(done)) => {
+                // Source side-effects: the apps whose state the target took
+                // hear it; media pauses unless the user said --keep. Nothing
+                // is ever closed here.
+                let told = apps::done(&found, &done.restored_apps, &peer_id.name, !done.keep);
+                let fetched = done
+                    .files
+                    .iter()
+                    .filter(|f| f.status == "fetched" || f.status == "conflict")
+                    .count();
+                log(&format!(
+                    "handoff to {who_name} done: {} restored, {} skipped{}; {told} app(s) {}",
+                    done.restored.len(),
+                    done.skipped.len(),
+                    if done.files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {fetched} of {} file(s) fetched", done.files.len())
+                    },
+                    if done.keep {
+                        "told (kept as they were)"
+                    } else {
+                        "told to pause"
+                    }
+                ));
+                break;
+            }
+            Ok(_) | Err(_) => {
+                log(&format!("{who_name} did not report the end of the handoff"));
+                break;
+            }
         }
-        Ok(_) | Err(_) => log(&format!("{who_name} did not report the end of the handoff")),
     }
     Ok(())
 }

@@ -17,7 +17,14 @@
 //! 5. Put the clipboard in place, wait for the windows (bounded), tell the
 //!    source DONE with the apps whose state was taken (they pause media
 //!    unless `--keep`), exit 0 (all), 2 (partly) or 1 (nothing).
+//!
+//! Between 2 and 3, the files the snapshot names are checked against this
+//! machine (see `files`): the missing or different ones are fetched before
+//! any program starts, and the restore file tells each app where its files
+//! are here (a conflict copy when the local file differs).
 
+use crate::files::{self, Action};
+use crate::index::Index;
 use crate::launch::{self, Gate};
 use crate::localapi;
 use crate::trust::{self, Trusted};
@@ -25,15 +32,15 @@ use crate::wm::{self, Wm};
 use crate::Result;
 use nirulink_proto::contract::{self, RestoreFile};
 use nirulink_proto::{
-    self as proto, AppState, Done, Hello, Layout, Message, Skipped, Snapshot, Window,
+    self as proto, AppState, Done, FileResult, Hello, Layout, Message, Skipped, Snapshot, Window,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: nirulink handoff [HOST [--dry-run] [--json] [--workspace N] [--keep] [--only LIST] [--except LIST] [--detach-remote] [--timeout SECONDS]]";
+const USAGE: &str = "usage: nirulink handoff [HOST [--dry-run] [--json] [--workspace N] [--keep] [--only LIST] [--except LIST] [--detach-remote] [--timeout SECONDS] [--max-size MB]]";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
@@ -50,6 +57,8 @@ pub struct Options {
     /// Terminals that ran tmux on the source open in the folder only,
     /// instead of attaching to the session over SSH.
     pub detach_remote: bool,
+    /// The cap on file bytes per handoff (`--max-size`).
+    pub max_size: u64,
 }
 
 fn categories(flag: &str, list: Option<&String>) -> Result<Vec<String>> {
@@ -72,9 +81,22 @@ fn categories(flag: &str, list: Option<&String>) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// `--max-size`: megabytes, or a number with K, M or G (powers of 1024).
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.char_indices().last()? {
+        (i, 'k' | 'K') => (&s[..i], 1u64 << 10),
+        (i, 'm' | 'M') => (&s[..i], 1 << 20),
+        (i, 'g' | 'G') => (&s[..i], 1 << 30),
+        _ => (s, 1 << 20),
+    };
+    num.parse::<u64>().ok()?.checked_mul(mult)
+}
+
 pub fn parse_args(args: &[String]) -> Result<Options> {
     let mut o = Options {
         timeout: Duration::from_secs(10),
+        max_size: files::DEFAULT_MAX_BYTES,
         ..Default::default()
     };
     let mut it = args.iter();
@@ -102,6 +124,13 @@ pub fn parse_args(args: &[String]) -> Result<Options> {
             "--only" => o.only = categories(a, it.next())?,
             "--except" => o.except = categories(a, it.next())?,
             "--detach-remote" => o.detach_remote = true,
+            "--max-size" => {
+                o.max_size = it
+                    .next()
+                    .and_then(|s| parse_size(s))
+                    .filter(|n| *n <= files::HARD_MAX)
+                    .ok_or("--max-size takes megabytes (or a size with K, M or G), at most 4G")?;
+            }
             "--lock-source" | "--back" | "--allow-locked" | "--with-theme" => {
                 return Err(format!(
                     "{a} is not available yet: this NIRULINK hands off the layout, the apps' content and the clipboard"
@@ -383,7 +412,13 @@ pub fn run(args: &[String]) -> Result<i32> {
         &mut stream,
         &Message::Hello(Hello {
             v: proto::VERSION,
-            want: vec!["layout".into(), "apps".into(), "clipboard".into()],
+            want: vec![
+                "layout".into(),
+                "apps".into(),
+                "clipboard".into(),
+                "files".into(),
+                "browser".into(),
+            ],
             only: o.only.clone(),
             except: o.except.clone(),
             target: status.self_.display_name(),
@@ -421,6 +456,10 @@ pub fn run(args: &[String]) -> Result<i32> {
         ),
         serde_json::json!({ "windows": snapshot.layout.windows.len(), "source": snapshot.source }),
     );
+
+    // Files the apps name, before any program starts.
+    let source_name = peer.display_name();
+    let taken = take_files(&mut stream, &snapshot, &source_name, &o, &r)?;
 
     // 3. Plan against this machine's screens.
     let local_wm = Wm::connect()?;
@@ -486,7 +525,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         r.event(
             "done",
             "Dry run: nothing changed.",
-            serde_json::json!({ "exit": 0 }),
+            serde_json::json!({ "exit": 0, "files": taken.restore }),
         );
         return Ok(0);
     }
@@ -515,7 +554,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 source: host.clone(),
                 created: contract::now_secs(),
                 options: options.clone(),
-                files: Default::default(),
+                files: files_for(&l.apps, &taken.restore),
                 apps: l
                     .apps
                     .iter()
@@ -654,6 +693,8 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
     launch::reap();
 
+    let window_skips = skipped.len();
+    skipped.extend(taken.skipped.iter().cloned());
     let done = Done {
         v: proto::VERSION,
         restored: restored.clone(),
@@ -661,26 +702,57 @@ pub fn run(args: &[String]) -> Result<i32> {
         keep: o.keep,
         lock_source: false,
         restored_apps: restored_apps.clone(),
+        files: taken.results.clone(),
     };
     let _ = proto::write_frame(&mut stream, &Message::Done(done));
-    let total = restored.len() + skipped.len();
+    let good = restored.len() + taken.ok;
     let exit = if skipped.is_empty() {
         0
-    } else if restored.is_empty() && total > 0 {
+    } else if good == 0 {
         1
     } else {
         2
     };
+    let files_text = if taken.results.is_empty() {
+        String::new()
+    } else {
+        format!(", {} of {} file(s) in place", taken.ok, taken.results.len())
+    };
     r.event(
         "done",
         &format!(
-            "{} of {total} window(s) restored from {host} in {} ms.",
+            "{} of {} window(s) restored{files_text} from {host} in {} ms.",
             restored.len(),
+            restored.len() + window_skips,
             r.ms()
         ),
-        serde_json::json!({ "restored": restored, "apps": restored_app_names, "skipped": skipped, "exit": exit, "total_ms": r.ms() }),
+        serde_json::json!({
+            "restored": restored,
+            "apps": restored_app_names,
+            "skipped": skipped,
+            "files": taken.restore,
+            "exit": exit,
+            "total_ms": r.ms(),
+        }),
     );
     Ok(exit)
+}
+
+/// The files layer's locations of the paths these app states name, so
+/// each restore file carries only its own (the cap on its size holds).
+fn files_for(apps: &[AppState], restore: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if restore.is_empty() {
+        return BTreeMap::new();
+    }
+    let states = serde_json::to_string(&apps.iter().map(|a| &a.state).collect::<Vec<_>>())
+        .unwrap_or_default();
+    restore
+        .iter()
+        .filter(|(path, _)| {
+            serde_json::to_string(path).is_ok_and(|quoted| states.contains(&quoted))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Restore files nobody took (a program that did not start) go after
@@ -701,6 +773,180 @@ fn forget_stale(dir: &std::path::Path) {
             let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// What became of the snapshot's files.
+#[derive(Debug, Default)]
+struct Taken {
+    results: Vec<FileResult>,
+    /// For the app restore: snapshot path -> where the file is here
+    /// (absolute). Files that are not here are absent.
+    restore: BTreeMap<String, String>,
+    skipped: Vec<Skipped>,
+    /// Files in place (already here or fetched).
+    ok: usize,
+}
+
+/// Check the snapshot's files against this machine and fetch the missing
+/// or different ones (not in a dry run).
+fn take_files(
+    stream: &mut TcpStream,
+    snapshot: &Snapshot,
+    source_name: &str,
+    o: &Options,
+    r: &Report,
+) -> Result<Taken> {
+    let mut taken = Taken::default();
+    if snapshot.paths.is_empty() {
+        return Ok(taken);
+    }
+    let home = files::home();
+    let t = Instant::now();
+    let mut index = Index::open();
+    let offered = snapshot.files >= 1;
+    let plan = files::check(
+        &snapshot.paths,
+        &home,
+        source_name,
+        o.max_size,
+        offered,
+        &mut index,
+    );
+    let count = |f: fn(&Action) -> bool| plan.iter().filter(|p| f(&p.action)).count();
+    let to_fetch: u64 = plan
+        .iter()
+        .filter(|p| matches!(p.action, Action::Fetch { .. }))
+        .map(|p| p.entry.size)
+        .sum();
+    let (same, fetch, skip) = (
+        count(|a| matches!(a, Action::Same { .. })),
+        count(|a| matches!(a, Action::Fetch { .. })),
+        count(|a| matches!(a, Action::Skip(_))),
+    );
+    r.event(
+        "files-check",
+        &format!(
+            "{} file(s): {same} already here, {fetch} to fetch ({} KB), {skip} skipped.",
+            plan.len(),
+            to_fetch.div_ceil(1024)
+        ),
+        serde_json::json!({
+            "files": plan.len(),
+            "same": same,
+            "fetch": fetch,
+            "skipped": skip,
+            "bytes": to_fetch,
+            "hashed": index.hashed,
+            "check_ms": t.elapsed().as_millis() as u64,
+        }),
+    );
+    let mut outcome: Vec<Option<std::result::Result<std::path::PathBuf, String>>> =
+        vec![None; plan.len()];
+    if o.dry_run {
+        for p in &plan {
+            if let Action::Fetch { dest, .. } = &p.action {
+                r.event(
+                    "would-fetch",
+                    &format!(
+                        "would fetch {} to {}",
+                        p.entry.path,
+                        files::tilde(&home, dest)
+                    ),
+                    serde_json::json!({ "path": p.entry.path, "to": files::tilde(&home, dest), "size": p.entry.size }),
+                );
+            }
+        }
+    } else if fetch > 0 {
+        let mut on = |e: &files::FetchEvent| {
+            match e {
+            files::FetchEvent::Bytes { received, total } => r.event(
+                "files-progress",
+                "",
+                serde_json::json!({ "bytes": received, "total": total }),
+            ),
+            files::FetchEvent::Done {
+                path,
+                location,
+                bytes,
+                ms,
+            } => r.event(
+                "file",
+                &format!("fetched: {path} -> {}", files::tilde(&home, location)),
+                serde_json::json!({ "path": path, "location": files::tilde(&home, location), "bytes": bytes, "ms": ms, "ok": true }),
+            ),
+            files::FetchEvent::Failed { path, reason } => r.event(
+                "file",
+                &format!("failed: {path} ({reason})"),
+                serde_json::json!({ "path": path, "reason": reason, "ok": false }),
+            ),
+        }
+        };
+        let report = files::fetch(stream, &plan, o.max_size, &mut index, &mut on)?;
+        let mbps = if report.ms > 0 {
+            report.bytes as f64 / 1_048_576.0 / (report.ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
+        r.event(
+            "files",
+            &format!(
+                "Fetched {} file(s), {} KB ({} KB on the wire) in {} ms.",
+                report.results.iter().filter(|x| x.1.is_ok()).count(),
+                report.bytes.div_ceil(1024),
+                report.wire.div_ceil(1024),
+                report.ms
+            ),
+            serde_json::json!({
+                "fetched": report.results.iter().filter(|x| x.1.is_ok()).count(),
+                "failed": report.results.iter().filter(|x| x.1.is_err()).count(),
+                "bytes": report.bytes,
+                "wire_bytes": report.wire,
+                "ms": report.ms,
+                "mib_per_s": (mbps * 10.0).round() / 10.0,
+            }),
+        );
+        for (i, res) in report.results {
+            outcome[i] = Some(res);
+        }
+    }
+    let _ = index.save();
+    for (i, p) in plan.iter().enumerate() {
+        let (status, location, reason) = match (&p.action, outcome[i].take()) {
+            (Action::Same { location, .. }, _) => ("same", Some(location.clone()), String::new()),
+            (Action::Skip(why), _) => ("skipped", None, why.clone()),
+            (Action::Fetch { conflict, .. }, Some(Ok(at))) => (
+                if *conflict { "conflict" } else { "fetched" },
+                Some(at),
+                String::new(),
+            ),
+            (Action::Fetch { .. }, Some(Err(why))) => ("failed", None, why),
+            (Action::Fetch { dest, .. }, None) => (
+                "skipped",
+                None,
+                format!("dry run: would fetch to {}", files::tilde(&home, dest)),
+            ),
+        };
+        if let Some(at) = &location {
+            taken.ok += 1;
+            taken
+                .restore
+                .insert(p.entry.path.clone(), at.display().to_string());
+        } else if !o.dry_run {
+            taken.skipped.push(Skipped {
+                what: p.entry.path.clone(),
+                reason: reason.clone(),
+            });
+        }
+        taken.results.push(FileResult {
+            path: p.entry.path.clone(),
+            status: status.into(),
+            location: location
+                .map(|l| files::tilde(&home, &l))
+                .unwrap_or_default(),
+            reason,
+        });
+    }
+    Ok(taken)
 }
 
 #[cfg(test)]
@@ -921,5 +1167,20 @@ mod tests {
         let e = parse_args(&["void3".into(), "--lock-source".into()]).unwrap_err();
         assert!(e.to_string().contains("not available yet"));
         assert!(parse_args(&["void3".into(), "--bogus".into()]).is_err());
+        assert_eq!(parse_args(&[]).unwrap().max_size, 200 << 20);
+        let o = parse_args(&["h".into(), "--max-size".into(), "50".into()]).unwrap();
+        assert_eq!(o.max_size, 50 << 20);
+        for (s, n) in [
+            ("0", 0),
+            ("512K", 512 << 10),
+            ("2g", 2 << 30),
+            ("7M", 7 << 20),
+        ] {
+            assert_eq!(parse_size(s), Some(n), "{s}");
+        }
+        for bad in ["", "x", "-1", "5T", "1.5G"] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
+        assert!(parse_args(&["h".into(), "--max-size".into(), "5G".into()]).is_err());
     }
 }
