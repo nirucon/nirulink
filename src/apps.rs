@@ -114,6 +114,16 @@ pub fn find_with(
 /// Ask every app for its state in parallel; whatever has not answered by
 /// `deadline` is left out (its window is restored as layout only).
 pub fn dump_all(found: &[Found], deadline: Instant) -> Vec<(Found, Dump)> {
+    dump_all_with(found, deadline, || ()).0
+}
+
+/// [`dump_all`], running `meanwhile` on this thread while the apps answer
+/// (the clipboard: no extra thread for it).
+pub fn dump_all_with<T>(
+    found: &[Found],
+    deadline: Instant,
+    meanwhile: impl FnOnce() -> T,
+) -> (Vec<(Found, Dump)>, T) {
     let (tx, rx) = mpsc::channel();
     let mut asked = 0;
     for (i, f) in found.iter().enumerate() {
@@ -132,6 +142,7 @@ pub fn dump_all(found: &[Found], deadline: Instant) -> Vec<(Found, Dump)> {
         }
     }
     drop(tx);
+    let other = meanwhile();
     let mut out = Vec::new();
     for _ in 0..asked {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -149,7 +160,7 @@ pub fn dump_all(found: &[Found], deadline: Instant) -> Vec<(Found, Dump)> {
         }
     }
     out.sort_by_key(|(f, _)| (f.window_pid, f.depth, f.pid));
-    out
+    (out, other)
 }
 
 /// The snapshot's app entries. The window id is the one the app named when

@@ -255,6 +255,28 @@ fn assignment(lower: &str) -> bool {
     })
 }
 
+/// `log2` without libm (serve stays off the math library: a smaller
+/// resident set). Exact enough for a threshold: the error is below 1e-9.
+fn log2(x: f64) -> f64 {
+    if x <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    // The mantissa in [1, 2).
+    let m = f64::from_bits((bits & !(0x7ff << 52)) | (1023 << 52));
+    // ln(m) = 2 atanh(z), z = (m - 1) / (m + 1) <= 1/3.
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let mut term = z;
+    let mut sum = 0.0;
+    for k in 0..12 {
+        sum += term / (2 * k + 1) as f64;
+        term *= z2;
+    }
+    exp as f64 + 2.0 * sum * std::f64::consts::LOG2_E
+}
+
 /// Shannon entropy in bits per character.
 pub fn entropy(s: &str) -> f64 {
     let mut counts: HashMap<char, usize> = HashMap::new();
@@ -270,7 +292,7 @@ pub fn entropy(s: &str) -> f64 {
         .values()
         .map(|&k| {
             let p = k as f64 / n as f64;
-            -p * p.log2()
+            -p * log2(p)
         })
         .sum()
 }
@@ -652,6 +674,15 @@ mod tests {
         assert!(!Filter::parse("clipboard = off").enabled);
         assert_eq!(Filter::parse("clipboard_entropy = 4.2").entropy, Some(4.2));
         assert_eq!(Filter::parse("clipboard = maybe"), Filter::default());
+    }
+
+    #[test]
+    fn log2_matches_the_math_library() {
+        for x in [
+            1e-6, 0.001, 0.1, 0.25, 0.3333, 0.5, 0.75, 0.999, 1.0, 2.0, 3.0, 1000.0,
+        ] {
+            assert!((log2(x) - x.log2()).abs() < 1e-9, "{x}");
+        }
     }
 
     #[test]

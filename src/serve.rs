@@ -202,6 +202,13 @@ pub fn run(args: &[String]) -> Result<i32> {
     if !args.is_empty() {
         return Err("usage: nirulink serve".into());
     }
+    // One malloc arena for every thread: a handoff's short-lived threads
+    // would otherwise each keep one, and serve idles under 3 MB.
+    #[cfg(target_env = "gnu")]
+    // SAFETY: plain call before any thread exists.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
     // First of all, so a SIGHUP from `nirulink trust` can never end us.
     let hup = Hup::new()?;
     // The session's X connection: when it closes, the session is over.
@@ -347,6 +354,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                         if let Err(e) = serve_one(stream, peer) {
                             log(&format!("{peer}: {e}"));
                         }
+                        // Give the handoff's memory back: serve idles small.
+                        #[cfg(target_env = "gnu")]
+                        // SAFETY: plain call; glibc trims its own heaps.
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
                         count.fetch_sub(1, Ordering::SeqCst);
                     });
                 if spawned.is_err() {
@@ -401,18 +414,7 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
         }
     };
     let want = |layer: &str| hello.want.iter().any(|w| w == layer);
-    // The clipboard is read on its own X connection while the apps dump.
     let deadline = Instant::now() + contract::DUMP_DEADLINE;
-    let clip_thread = (want("clipboard") && proto::wanted("clipboard", &hello.only, &hello.except))
-        .then(|| {
-            let filter = clipboard::Filter::load(&trust::config_dir());
-            std::thread::Builder::new()
-                .name("nirulink-clip".into())
-                .stack_size(256 << 10)
-                .spawn(move || clipboard::read(&filter, deadline).ok().flatten())
-                .ok()
-        })
-        .flatten();
     let layout = match Wm::connect().and_then(|wm| wm.dump()) {
         Ok(l) => l,
         Err(e) => {
@@ -420,33 +422,40 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             return Err(e);
         }
     };
-    // The app layer: every contract app behind a window, in parallel.
-    let (found, dumps) = if want("apps") {
+    // The app layer: every contract app behind a window, asked in
+    // parallel; the clipboard is read on this thread meanwhile.
+    let found: Vec<apps::Found> = if want("apps") {
         let pids: HashSet<u32> = layout.windows.iter().filter_map(|w| w.pid).collect();
-        let found: Vec<apps::Found> = apps::find_with(&contract::socket_dir(), &pids, apps::parent)
+        apps::find_with(&contract::socket_dir(), &pids, apps::parent)
             .into_iter()
             .filter(|f| {
                 let c = proto::category(&f.exe);
                 c == "other" || proto::wanted(c, &hello.only, &hello.except)
             })
-            .collect();
-        let dumps: Vec<_> = apps::dump_all(&found, deadline)
-            .into_iter()
-            .filter(|(_, d)| {
-                let c = proto::category(&d.app);
-                c == "other" || proto::wanted(c, &hello.only, &hello.except)
-            })
-            .collect();
-        (found, dumps)
+            .collect()
     } else {
-        (Vec::new(), Vec::new())
+        Vec::new()
     };
+    let read_clip = want("clipboard") && proto::wanted("clipboard", &hello.only, &hello.except);
+    let (dumps, clip) = apps::dump_all_with(&found, deadline, || {
+        if !read_clip {
+            return None;
+        }
+        let filter = clipboard::Filter::load(&trust::config_dir());
+        clipboard::read(&filter, deadline).ok().flatten()
+    });
+    let dumps: Vec<_> = dumps
+        .into_iter()
+        .filter(|(_, d)| {
+            let c = proto::category(&d.app);
+            c == "other" || proto::wanted(c, &hello.only, &hello.except)
+        })
+        .collect();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let paths = home
         .map(|h| apps::checked_paths(&dumps, &h))
         .unwrap_or_default();
     let app_states = apps::states(&dumps, &layout);
-    let clip = clip_thread.and_then(|t| t.join().ok().flatten());
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
     let snapshot = Snapshot {
