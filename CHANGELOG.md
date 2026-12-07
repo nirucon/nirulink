@@ -7,7 +7,7 @@ First version: phase 1 ("Core") of the NIRUX handoff design.
 - `nirulink-proto`: length-prefixed JSON frames, HELLO, SNAPSHOT, DONE and
   ERROR, versioned, unknown fields and messages ignored.
 - `nirulink serve`: one thread, `poll()` without a timeout, 0 idle wakeups,
-  2.5 MB RSS idle (2.8 MB after a handoff); listens only on the Tailscale addresses and only while a peer
+  under 1 MB RSS as the released static binary; listens only on the Tailscale addresses and only while a peer
   is paired; `whois` check (same login, untagged, pinned StableID).
 - `nirulink trust HOST`: pairing with both StableIDs and a 6-digit code from
   both node keys; `--list`, `--remove`.

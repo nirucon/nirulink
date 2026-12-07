@@ -73,8 +73,9 @@ nirulink handoff void3
 Measured on othala with two private Xvfb displays and two xterms (release
 build, three runs): snapshot received under 1 ms after the command, programs
 started and placements in after 1 ms, both windows mapped and placed after
-38 to 48 ms (including xterm start). `serve` idles with 0 wakeups and 2.5 MB
-RSS (2.8 MB after a handoff); the binary is 0.86 MB.
+38 to 48 ms (including xterm start). `serve` idles with 0 wakeups. The
+released static (musl) binary is 0.99 MB and `serve` takes 0.96 MB RSS; a
+glibc build takes 2.5 MB (2.8 MB after a handoff).
 
 ## Security
 
@@ -128,6 +129,7 @@ A handoff copies a session from one machine to another, so the bar is high.
 
 ```sh
 cargo build --release
+cargo build --release --target x86_64-unknown-linux-musl   # what a release ships
 cargo test --workspace                    # protocol, whois decision table, pairing CLI
 NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e -- --ignored
 ```
