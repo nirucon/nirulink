@@ -1,0 +1,13 @@
+//! NIRULINK: take over the session of another NIRUX machine in the same
+//! tailnet (`nirux handoff HOST`). See README.md for the model and the
+//! security notes.
+
+pub mod handoff;
+pub mod launch;
+pub mod localapi;
+pub mod net;
+pub mod serve;
+pub mod trust;
+pub mod wm;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

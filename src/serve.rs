@@ -1,0 +1,455 @@
+//! `nirulink serve`: the session service, one per X session.
+//!
+//! One thread blocks in `poll(2)` without a timeout over the listeners, the
+//! X connection (to leave with the session), an inotify watch on the config
+//! directory (pairing changes) and a timerfd (retrying the bind while
+//! Tailscale is not up). Idle, it wakes up never. Each accepted connection
+//! gets one short-lived worker thread; at most two run at a time.
+//!
+//! Nothing listens until at least one peer is paired, and then only on this
+//! machine's Tailscale addresses. Every connection is checked with `whois`
+//! before a byte of the session leaves (see `trust::decide`).
+
+use crate::localapi;
+use crate::trust::{self, Trusted};
+use crate::wm::Wm;
+use crate::Result;
+use nirulink_proto::{self as proto, Message, Snapshot, SourceInfo};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use x11rb::connection::Connection;
+
+const MAX_WORKERS: usize = 2;
+/// How long a peer may take to say HELLO, and to read the snapshot.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the target may take to restore before it reports DONE.
+const DONE_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn log(msg: &str) {
+    eprintln!("nirulink: {msg}");
+}
+
+/// The bind retry: 5 s at first, doubling to at most 5 minutes.
+fn next_retry(current: u64) -> u64 {
+    if current == 0 {
+        5
+    } else {
+        (current * 2).min(300)
+    }
+}
+
+struct Timer(i32);
+
+impl Timer {
+    fn new() -> Result<Self> {
+        // SAFETY: plain syscall; the descriptor is owned by Timer.
+        let fd = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_MONOTONIC,
+                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(fd))
+    }
+
+    /// Fire once after `secs` seconds; 0 disarms.
+    fn arm(&self, secs: u64) {
+        let spec = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: libc::timespec {
+                tv_sec: secs as libc::time_t,
+                tv_nsec: 0,
+            },
+        };
+        // SAFETY: valid itimerspec, our own descriptor.
+        unsafe {
+            libc::timerfd_settime(self.0, 0, &spec, std::ptr::null_mut());
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 8];
+        // SAFETY: reading 8 bytes into a live buffer.
+        unsafe {
+            libc::read(self.0, buf.as_mut_ptr().cast(), buf.len());
+        }
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        // SAFETY: our own descriptor.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// SIGHUP through a signalfd: `nirulink trust` changed the pairing.
+struct Hup(i32);
+
+impl Hup {
+    /// Block SIGHUP (before any thread exists, so every thread has it
+    /// blocked) and read it from a descriptor instead.
+    fn new() -> Result<Self> {
+        // SAFETY: plain signal-mask and signalfd syscalls on a local set.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGHUP);
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+                return Err("cannot block SIGHUP".into());
+            }
+            let fd = libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self(fd))
+        }
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 128];
+        // SAFETY: reading whole signalfd_siginfo records into a live buffer.
+        while unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
+impl Drop for Hup {
+    fn drop(&mut self) {
+        // SAFETY: our own descriptor.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// inotify on the config directory: the trusted file appearing, changing or
+/// going away.
+struct Watch(i32);
+
+impl Watch {
+    fn new(dir: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        // SAFETY: plain syscalls on a descriptor Watch owns.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()))?;
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e.into());
+        }
+        Ok(Self(fd))
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 4096];
+        // SAFETY: reading into a live buffer until it is empty.
+        while unsafe { libc::read(self.0, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: our own descriptor.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// Bind every Tailscale address of this machine.
+fn bind() -> Result<Vec<TcpListener>> {
+    let status = if std::env::var_os("NIRULINK_TEST_BIND").is_some() {
+        localapi::Status::default()
+    } else {
+        localapi::status()?
+    };
+    let addrs = crate::net::listen_addrs(&status, proto::PORT)?;
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        // Belt and braces: whatever the source of the list, never an
+        // address outside Tailscale or loopback (tests).
+        if !(crate::net::is_tailscale(addr.ip()) || addr.ip().is_loopback()) {
+            return Err(format!("refusing to listen on {addr}").into());
+        }
+        let l = TcpListener::bind(addr).map_err(|e| format!("cannot listen on {addr}: {e}"))?;
+        l.set_nonblocking(true)?;
+        listeners.push(l);
+    }
+    Ok(listeners)
+}
+
+pub fn run(args: &[String]) -> Result<i32> {
+    if !args.is_empty() {
+        return Err("usage: nirulink serve".into());
+    }
+    // First of all, so a SIGHUP from `nirulink trust` can never end us.
+    let hup = Hup::new()?;
+    // The session's X connection: when it closes, the session is over.
+    let (x, _) = x11rb::connect(None).map_err(|e| format!("no X display ({e})"))?;
+    let x_fd = x.stream().as_raw_fd();
+    // Pairing changes arrive as SIGHUP from `nirulink trust`, and through
+    // inotify for hand edits. A user whose inotify instances are used up
+    // (128 by default, and desktops use many) still gets a working serve:
+    // SIGHUP alone is enough, and every connection reads the file again.
+    let watch = match Watch::new(&trust::config_dir()) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            log(&format!(
+                "cannot watch {} ({e}); pairing changes arrive from `nirulink trust` only",
+                trust::config_dir().display()
+            ));
+            None
+        }
+    };
+    let timer = Timer::new()?;
+    let workers = Arc::new(AtomicUsize::new(0));
+    let mut listeners: Vec<TcpListener> = Vec::new();
+    // Seconds of the current bind backoff; 0 when not backing off.
+    let mut retry = 0u64;
+    // A bind attempt is due: at start, after a pairing change, or when the
+    // backoff timer fired.
+    let mut due = true;
+    let mut wanted_before = None;
+
+    loop {
+        let wanted = !Trusted::load().is_empty();
+        if wanted_before != Some(wanted) {
+            if !wanted {
+                log("no paired peer: not listening (pair one with `nirulink trust HOST`)");
+            }
+            wanted_before = Some(wanted);
+        }
+        if !wanted {
+            if !listeners.is_empty() {
+                listeners.clear();
+                log("the last paired peer was removed: stopped listening");
+            }
+            retry = 0;
+            timer.arm(0);
+        } else if listeners.is_empty() && due {
+            match bind() {
+                Ok(l) => {
+                    let addrs: Vec<String> = l
+                        .iter()
+                        .filter_map(|l| l.local_addr().ok())
+                        .map(|a| a.to_string())
+                        .collect();
+                    log(&format!("listening on {}", addrs.join(", ")));
+                    listeners = l;
+                    retry = 0;
+                    timer.arm(0);
+                }
+                Err(e) => {
+                    retry = next_retry(retry);
+                    log(&format!("{e}; trying again in {retry} s"));
+                    timer.arm(retry);
+                }
+            }
+        }
+        due = false;
+
+        let mut fds: Vec<libc::pollfd> = listeners
+            .iter()
+            .map(|l| libc::pollfd {
+                fd: l.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let fixed = fds.len();
+        // A missing watch is a descriptor poll() ignores (-1).
+        for fd in [x_fd, watch.as_ref().map_or(-1, |w| w.0), timer.0, hup.0] {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        // SAFETY: a live array of pollfd; no timeout: idle costs nothing.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.into());
+        }
+        if fds[fixed].revents != 0 {
+            // We ask for no events (only MappingNotify comes unasked):
+            // readable almost always means the server went away.
+            loop {
+                match x.poll_for_event() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(_) => {
+                        log("the X session ended");
+                        return Ok(0);
+                    }
+                }
+            }
+        }
+        if fds[fixed + 1].revents != 0 {
+            if let Some(w) = &watch {
+                w.drain();
+            }
+            // A new pairing is worth an immediate bind attempt.
+            due = true;
+        }
+        if fds[fixed + 2].revents != 0 {
+            timer.drain();
+            due = true;
+        }
+        if fds[fixed + 3].revents != 0 {
+            hup.drain();
+            due = true;
+        }
+        for (i, l) in listeners.iter().enumerate() {
+            if fds[i].revents == 0 {
+                continue;
+            }
+            while let Ok((stream, peer)) = l.accept() {
+                let _ = stream.set_nonblocking(false);
+                if workers.load(Ordering::SeqCst) >= MAX_WORKERS {
+                    let mut stream = stream;
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &Message::error("busy", "another handoff is running"),
+                    );
+                    continue;
+                }
+                workers.fetch_add(1, Ordering::SeqCst);
+                let count = Arc::clone(&workers);
+                let spawned = std::thread::Builder::new()
+                    .name("nirulink-handoff".into())
+                    .stack_size(256 << 10)
+                    .spawn(move || {
+                        if let Err(e) = serve_one(stream, peer) {
+                            log(&format!("{peer}: {e}"));
+                        }
+                        count.fetch_sub(1, Ordering::SeqCst);
+                    });
+                if spawned.is_err() {
+                    workers.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// One connection: identity, HELLO, SNAPSHOT, DONE.
+fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let _ = stream.set_nodelay(true);
+
+    // Identity first: nothing is read from an unknown peer.
+    let own = localapi::status()?.own_login();
+    let who = localapi::whois(peer)?;
+    let accepted = trust::decide(who.as_ref(), own.as_deref(), &Trusted::load());
+    let peer_id = match accepted {
+        Ok(p) => p,
+        Err(reason) => {
+            log(&format!("refused {peer}: {reason}"));
+            let _ = proto::write_frame(
+                &mut stream,
+                &Message::error("not-trusted", "this machine does not trust you"),
+            );
+            return Ok(());
+        }
+    };
+    let who_name = if peer_id.name.is_empty() {
+        peer_id.stable_id.clone()
+    } else {
+        format!("{} ({})", peer_id.name, peer_id.stable_id)
+    };
+
+    let hello = match proto::read_frame::<_, Message>(&mut stream, proto::MAX_HELLO)? {
+        Message::Hello(h) => h,
+        other => {
+            let _ = proto::write_frame(
+                &mut stream,
+                &Message::error("bad-request", "expected hello"),
+            );
+            return Err(format!("expected hello, got {other:?}").into());
+        }
+    };
+    let layout = match Wm::connect().and_then(|wm| wm.dump()) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = proto::write_frame(&mut stream, &Message::error("no-session", e.to_string()));
+            return Err(e);
+        }
+    };
+    let windows = layout.windows.len();
+    let wm_name = layout.wm.clone();
+    let snapshot = Snapshot {
+        v: proto::VERSION,
+        source: SourceInfo {
+            host: hostname(),
+            wm: wm_name,
+            nirulink: env!("CARGO_PKG_VERSION").into(),
+            locked: false,
+        },
+        layout,
+        apps: Vec::new(),
+        paths: Vec::new(),
+    };
+    proto::write_frame(&mut stream, &Message::Snapshot(snapshot))?;
+    log(&format!(
+        "sent the layout ({windows} window(s), protocol {}) to {who_name}",
+        hello.v.min(proto::VERSION)
+    ));
+
+    stream.set_read_timeout(Some(DONE_TIMEOUT))?;
+    match proto::read_frame::<_, Message>(&mut stream, proto::MAX_HELLO) {
+        Ok(Message::Done(done)) => {
+            log(&format!(
+                "handoff to {who_name} done: {} restored, {} skipped",
+                done.restored.len(),
+                done.skipped.len()
+            ));
+        }
+        Ok(_) | Err(_) => log(&format!("{who_name} did not report the end of the handoff")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_bind_retry_backs_off_to_five_minutes() {
+        let mut r = 0;
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            r = super::next_retry(r);
+            seen.push(r);
+        }
+        assert_eq!(seen, vec![5, 10, 20, 40, 80, 160, 300, 300, 300]);
+    }
+}

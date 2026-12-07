@@ -1,0 +1,40 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: rustfmt, clippy }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+
+  msrv:
+    # The declared rust-version, shared with NIRUWM.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.75
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --locked --release
+
+  e2e-xvfb:
+    # Two private Xvfb displays, each with NIRUWM from its main branch.
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xterm xfonts-base
+      - run: git clone --depth 1 https://github.com/nirucon/niruwm /tmp/niruwm
+      - run: cargo build --release --locked --manifest-path /tmp/niruwm/Cargo.toml --bin niruwm
+      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e -- --ignored --nocapture 2>&1 | tee e2e.log
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: e2e-log, path: e2e.log, retention-days: 1 }
