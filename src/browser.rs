@@ -96,7 +96,9 @@ pub fn dump_all(layout: &mut Layout) -> Vec<serde_json::Value> {
             .zip(wids)
             .map(|(state, wid)| WindowEntry { wid, state })
             .collect();
-        if let Ok(v) = serde_json::to_value(&app) {
+        // Through bytes rather than `to_value`: the byte serializer is in
+        // the binary anyway, a `Value` one would add its own copy.
+        if let Ok(v) = serde_json::to_vec(&app).and_then(|b| serde_json::from_slice(&b)) {
             out.push(v);
         }
     }
@@ -109,7 +111,7 @@ pub fn dump_all(layout: &mut Layout) -> Vec<serde_json::Value> {
 pub struct Restore {
     pub browser: String,
     /// The program to start when the browser is not running here.
-    pub program: Option<Vec<String>>,
+    pub program: Option<String>,
     pub windows: Vec<(BrowserWindow, Window)>,
 }
 
@@ -128,7 +130,13 @@ pub fn split(snapshot: &Snapshot) -> (Layout, Vec<Restore>, Vec<Skipped>) {
         .find(|m| m.index == snapshot.layout.focused_monitor)
         .map_or(0, |m| m.active_tag);
     for value in &snapshot.apps {
-        let Ok(app) = serde_json::from_value::<BrowserApp>(value.clone()) else {
+        if value.get("app").and_then(|a| a.as_str()) != Some("browser") {
+            continue;
+        }
+        // Through bytes, as in `dump_all`.
+        let Ok(app) =
+            serde_json::to_vec(value).and_then(|b| serde_json::from_slice::<BrowserApp>(&b))
+        else {
             continue;
         };
         if app.app != "browser" {
@@ -142,7 +150,7 @@ pub fn split(snapshot: &Snapshot) -> (Layout, Vec<Restore>, Vec<Skipped>) {
             .collect();
         let mut r = Restore {
             browser: app.browser.clone(),
-            program: mine.iter().find_map(|w| w.command.clone()),
+            program: mine.iter().find_map(source_program),
             windows: Vec::new(),
         };
         let mut covered = HashSet::new();
@@ -261,9 +269,19 @@ fn wait_for_host(child: u32, timeout: Duration) -> Option<(u32, PathBuf)> {
 /// `/bin/helium` wrapper sets up its libraries), else the path the source
 /// ran.
 fn program(r: &Restore) -> Option<PathBuf> {
-    let argv0 = r.program.as_ref()?.first()?;
-    let name = Path::new(argv0).file_name()?.to_str()?;
-    launch::resolve(name).or_else(|| launch::resolve(argv0))
+    let path = r.program.as_deref()?;
+    let name = Path::new(path).file_name()?.to_str()?;
+    launch::resolve(name).or_else(|| launch::resolve(path))
+}
+
+/// What the source ran: the executable, else the command's first word.
+/// Chromium rewrites its process title, so `/proc/PID/cmdline` of the
+/// browser is one string with every argument in it.
+fn source_program(w: &Window) -> Option<String> {
+    w.exe.clone().filter(|e| !e.is_empty()).or_else(|| {
+        let argv0 = w.command.as_ref()?.first()?;
+        argv0.split(' ').next().map(str::to_string)
+    })
 }
 
 fn placement(pid: Option<u32>, w: &Window) -> wm::Placement {
@@ -490,7 +508,8 @@ mod tests {
             pid: Some(pid),
             class: "helium".into(),
             title: title.into(),
-            command: Some(vec!["/opt/helium/helium".into()]),
+            // As Chromium shows it: one string.
+            command: Some(vec!["/opt/helium/helium --user-data-dir=/x/y --flag".into()]),
             tag: wid % 10,
             ..Default::default()
         }
@@ -589,7 +608,7 @@ mod tests {
         );
         assert_eq!(restores.len(), 1);
         let r = &restores[0];
-        assert_eq!(r.program, Some(vec!["/opt/helium/helium".to_string()]));
+        assert_eq!(r.program.as_deref(), Some("/opt/helium/helium"));
         assert_eq!(r.windows.len(), 2);
         assert_eq!(r.windows[0].1.wid, 3);
         assert_eq!(r.windows[0].1.tag, 3);

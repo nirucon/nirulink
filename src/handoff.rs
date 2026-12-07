@@ -108,6 +108,18 @@ fn label(w: &Window) -> String {
     format!("window {:#x}", w.wid)
 }
 
+/// Chromium-based browsers rewrite their process title, so their
+/// `/proc/PID/cmdline` is one string holding every argument. Such a
+/// command is split at its spaces when it does not name a program as it is.
+fn retitled(argv: &[String], resolve: impl Fn(&str) -> Option<PathBuf>) -> Vec<String> {
+    match argv {
+        [one] if one.contains(' ') && resolve(one).is_none() => {
+            one.split_whitespace().map(str::to_string).collect()
+        }
+        _ => argv.to_vec(),
+    }
+}
+
 /// Map the source's windows onto this machine. `resolve` finds a program.
 pub fn plan(
     source: &Layout,
@@ -138,6 +150,7 @@ pub fn plan(
             });
             continue;
         };
+        let argv = &retitled(argv, &resolve);
         let Some(exe) = resolve(&argv[0]) else {
             let program = argv[0].rsplit('/').next().unwrap_or(&argv[0]).to_string();
             plan.skipped.push(Skipped {
@@ -684,6 +697,32 @@ mod tests {
         // The focused screen's workspace wins on the shared screen.
         assert_eq!(p.view, vec![wm::View { monitor: 0, tag: 4 }]);
         assert_eq!(p.focus_monitor, Some(0));
+    }
+
+    #[test]
+    fn a_rewritten_process_title_still_starts_the_program() {
+        let source = Layout {
+            monitors: vec![monitor(0, 10, 0)],
+            windows: vec![window(
+                Some(&["/usr/bin/helium --user-data-dir=/x --flag"]),
+                "Helium",
+                0,
+                1,
+            )],
+            ..Default::default()
+        };
+        let on_path = |p: &str| (!p.contains(' ')).then(|| PathBuf::from(p));
+        let p = plan(&source, &source, None, on_path);
+        assert_eq!(
+            p.launches[0].argv,
+            vec!["/usr/bin/helium", "--user-data-dir=/x", "--flag"]
+        );
+        // A program whose path has a space stays as it is.
+        let spaced = |p: &str| (p == "/opt/my app/run").then(|| PathBuf::from(p));
+        assert_eq!(
+            retitled(&["/opt/my app/run".to_string()], spaced),
+            vec!["/opt/my app/run"]
+        );
     }
 
     #[test]
