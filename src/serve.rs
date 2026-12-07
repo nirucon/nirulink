@@ -10,16 +10,17 @@
 //! machine's Tailscale addresses. Every connection is checked with `whois`
 //! before a byte of the session leaves (see `trust::decide`).
 
-use crate::localapi;
 use crate::trust::{self, Trusted};
 use crate::wm::Wm;
 use crate::Result;
-use nirulink_proto::{self as proto, Message, Snapshot, SourceInfo};
+use crate::{apps, clipboard, localapi};
+use nirulink_proto::{self as proto, contract, Message, Snapshot, SourceInfo};
+use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 
 const MAX_WORKERS: usize = 2;
@@ -399,6 +400,19 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             return Err(format!("expected hello, got {other:?}").into());
         }
     };
+    let want = |layer: &str| hello.want.iter().any(|w| w == layer);
+    // The clipboard is read on its own X connection while the apps dump.
+    let deadline = Instant::now() + contract::DUMP_DEADLINE;
+    let clip_thread = (want("clipboard") && proto::wanted("clipboard", &hello.only, &hello.except))
+        .then(|| {
+            let filter = clipboard::Filter::load(&trust::config_dir());
+            std::thread::Builder::new()
+                .name("nirulink-clip".into())
+                .stack_size(256 << 10)
+                .spawn(move || clipboard::read(&filter, deadline).ok().flatten())
+                .ok()
+        })
+        .flatten();
     let layout = match Wm::connect().and_then(|wm| wm.dump()) {
         Ok(l) => l,
         Err(e) => {
@@ -406,6 +420,33 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             return Err(e);
         }
     };
+    // The app layer: every contract app behind a window, in parallel.
+    let (found, dumps) = if want("apps") {
+        let pids: HashSet<u32> = layout.windows.iter().filter_map(|w| w.pid).collect();
+        let found: Vec<apps::Found> = apps::find_with(&contract::socket_dir(), &pids, apps::parent)
+            .into_iter()
+            .filter(|f| {
+                let c = proto::category(&f.exe);
+                c == "other" || proto::wanted(c, &hello.only, &hello.except)
+            })
+            .collect();
+        let dumps: Vec<_> = apps::dump_all(&found, deadline)
+            .into_iter()
+            .filter(|(_, d)| {
+                let c = proto::category(&d.app);
+                c == "other" || proto::wanted(c, &hello.only, &hello.except)
+            })
+            .collect();
+        (found, dumps)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let paths = home
+        .map(|h| apps::checked_paths(&dumps, &h))
+        .unwrap_or_default();
+    let app_states = apps::states(&dumps, &layout);
+    let clip = clip_thread.and_then(|t| t.join().ok().flatten());
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
     let snapshot = Snapshot {
@@ -417,22 +458,40 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             locked: false,
         },
         layout,
-        apps: Vec::new(),
-        paths: Vec::new(),
+        apps: app_states,
+        paths,
+        clipboard: clip.clone().map(Box::new),
     };
     proto::write_frame(&mut stream, &Message::Snapshot(snapshot))?;
+    let clip_note = match &clip {
+        Some(c) if !c.withheld.is_empty() => format!(", clipboard held back: {}", c.withheld),
+        Some(c) if c.image.is_some() => ", the clipboard picture".into(),
+        Some(_) => ", the clipboard text".into(),
+        None => String::new(),
+    };
     log(&format!(
-        "sent the layout ({windows} window(s), protocol {}) to {who_name}",
+        "sent the session ({windows} window(s), {} app state(s) of {} app(s){clip_note}, protocol {}) to {who_name}",
+        dumps.iter().map(|(_, d)| d.windows.len()).sum::<usize>(),
+        found.len(),
         hello.v.min(proto::VERSION)
     ));
 
     stream.set_read_timeout(Some(DONE_TIMEOUT))?;
     match proto::read_frame::<_, Message>(&mut stream, proto::MAX_HELLO) {
         Ok(Message::Done(done)) => {
+            // Source side-effects: the apps whose state the target took
+            // hear it; media pauses unless the user said --keep. Nothing is
+            // ever closed here.
+            let told = apps::done(&found, &done.restored_apps, &peer_id.name, !done.keep);
             log(&format!(
-                "handoff to {who_name} done: {} restored, {} skipped",
+                "handoff to {who_name} done: {} restored, {} skipped; {told} app(s) {}",
                 done.restored.len(),
-                done.skipped.len()
+                done.skipped.len(),
+                if done.keep {
+                    "told (kept as they were)"
+                } else {
+                    "told to pause"
+                }
             ));
         }
         Ok(_) | Err(_) => log(&format!("{who_name} did not report the end of the handoff")),
