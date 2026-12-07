@@ -180,17 +180,17 @@ Xvfb displays, release builds:
 | `nirulink`, glibc build | | 1.58 MB |
 | `nirulink-browser`, static / glibc | | 0.68 / 0.58 MB |
 | `serve` idle wakeups | 0 | 0 |
-| `serve` RSS idle, static | 0.96 MB | 1.2 MB (1.3 MB after a handoff, 1.4 MB after 192 MiB of files) |
-| `serve` RSS idle, glibc | 2.5 MB | 2.7 MB (3.1 MB after a handoff, of which 0.2 MB heap) |
-| layout handoff, two xterms: windows placed / all mapped | 1 / 38 to 48 ms | 1 / 39 to 43 ms |
+| `serve` RSS idle, static | 0.96 MB | 1.2 to 1.3 MB (1.3 MB after a handoff, 1.4 to 1.6 MB after 192 MiB of files or a handoff with every layer) |
+| `serve` RSS idle, glibc | 2.5 MB | 2.8 to 3.0 MB (3.1 to 3.5 MB after a handoff, of which 0.2 to 0.3 MB heap) |
+| layout handoff, two xterms: windows placed / all mapped | 1 / 38 to 48 ms | 1 to 9 / 39 to 51 ms |
 
 One handoff with every layer (`tests/combined_e2e.rs`: two NIRUTERMs, one
 running NPLAY on a local file, a changed copy of that file on the target,
-Helium with three tabs not yet running on the target): snapshot 5 to 8 ms,
+Helium with three tabs not yet running on the target): snapshot 3 to 8 ms,
 the file checked and fetched in under 10 ms, programs started and placements
-in after 8 to 11 ms, the browser asked after 1.0 s (that includes starting
-Helium), every window mapped after 1.0 s. NPLAY plays on at the second the
-source paused at (31.7 s against 31.9 s), from the conflict copy.
+in after 6 to 11 ms, every window mapped after 1.0 to 1.3 s (that includes
+starting Helium, which dominates). NPLAY plays on at the second the source
+paused at (31.9 s against 32.1 s), from the conflict copy.
 
 ### Files
 

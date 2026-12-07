@@ -90,22 +90,23 @@ ways and gets the layout only. `nirulink`, `nirulink-proto` and the new
   content and browser layers the rest); a glibc build is 1.58 MB.
   `nirulink-browser` is 0.68 MB static, 0.58 MB glibc.
 - `serve`: 0 wakeups idle, before and after handoffs. RSS of the static
-  binary 1.2 MB idle, 1.3 MB after a handoff, 1.4 MB after 192 MiB of files
-  (0.1.0: 0.96 MB). A glibc build 2.7 MB idle and 3.1 MB after a handoff,
-  of which 0.2 MB heap: one malloc arena and a trim after each handoff keep
+  binary 1.2 to 1.3 MB idle, 1.3 MB after a handoff, 1.4 to 1.6 MB after
+  192 MiB of files or a handoff with every layer (0.1.0: 0.96 MB). A glibc
+  build 2.8 to 3.0 MB idle and 3.1 to 3.5 MB after, of which 0.2 to 0.3 MB
+  heap: one malloc arena and a trim after each handoff keep
   it there. The tests now hold the static binary to 3 MB and a glibc build
   to its heap.
 - One handoff with every layer (two NIRUTERMs, NPLAY on a local file that
   differs on the target, Helium with three tabs not yet running there):
-  snapshot 5 to 8 ms, the file checked and fetched in under 10 ms, programs
-  started and placements in after 8 to 11 ms, every window mapped after
-  1.0 s (that includes starting Helium); NPLAY plays the conflict copy at
-  the second the source paused at.
-- Files over loopback: 192 MiB in 0.83 s (230 MiB/s, the target's sha256
-  is the limit), 34 % of the bytes on the wire.
-- Browser: a dump of 30 tabs 12 ms; three browser windows placed 0.47 s
-  after the handoff started with Helium running on the target, 1.5 s when
-  it had to start Helium.
+  snapshot 3 to 8 ms, the file checked and fetched in under 10 ms, programs
+  started and placements in after 6 to 11 ms, every window mapped after
+  1.0 to 1.3 s (that includes starting Helium); NPLAY plays the conflict
+  copy at the second the source paused at.
+- Files over loopback: 192 MiB in 0.80 to 0.83 s (232 to 242 MiB/s, the
+  target's sha256 is the limit), 34 % of the bytes on the wire.
+- Browser: a dump of 30 tabs 6 to 12 ms (median); three browser windows
+  placed 0.26 to 0.47 s after the handoff started with Helium running on
+  the target, 1.15 to 1.5 s when it had to start Helium.
 
 **CI and release**
 

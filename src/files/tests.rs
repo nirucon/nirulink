@@ -2,7 +2,30 @@ use super::*;
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 
-fn tmpdir(name: &str) -> PathBuf {
+/// A temporary folder of one test, removed when it goes out of scope
+/// (also when the test fails).
+struct TmpDir(PathBuf);
+
+impl std::ops::Deref for TmpDir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TmpDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tmpdir(name: &str) -> TmpDir {
     let d = std::env::temp_dir().join(format!(
         "nirulink-files-{name}-{}-{:?}",
         std::process::id(),
@@ -10,7 +33,7 @@ fn tmpdir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    TmpDir(d)
 }
 
 fn sha(data: &[u8]) -> String {
@@ -529,7 +552,7 @@ fn run_liar(
     offered: &[PathEntry],
     max: u64,
     script: impl FnOnce(&mut TcpStream, Get) + Send + 'static,
-) -> (PathBuf, FetchReport) {
+) -> (TmpDir, FetchReport) {
     let d = tmpdir(name);
     let mut ix = Index::at(None);
     let plan = check(offered, &d, "liar", max, true, &mut ix);
