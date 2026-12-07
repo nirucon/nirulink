@@ -6,6 +6,12 @@
 //! Needs Xvfb, xterm and a NIRUWM with session-dump (0.39 or later):
 //!   NIRUWM_BIN=/path/to/niruwm cargo test --test e2e -- --ignored
 //! NIRULINK_E2E_DISPLAYS=":102 :103" picks the two display numbers.
+//!
+//! The content test (the app layer and the clipboard) also needs NIRUTERM
+//! 0.4 and NPLAY 2.1 (with the app contract), mpv, ffmpeg and xclip:
+//!   NIRUWM_BIN=… NIRUTERM_BIN=… NPLAY_BIN=… cargo test --test e2e -- --ignored
+//! NIRULINK_E2E_CONTENT_DISPLAYS=":104 :105" picks its two displays. mpv
+//! plays to a null audio output there (MPV_HOME), never to the speakers.
 mod common;
 
 use common::*;
@@ -425,5 +431,382 @@ fn a_session_moves_between_two_displays() {
         }
     }
     drop(target);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The state a contract app answers, found by its process among the
+/// sockets of one runtime folder.
+fn dumps(run: &Path) -> Vec<(u32, nirulink_proto::contract::Dump)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(run.join("nirulink/app"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(pid) = name.strip_suffix(".sock").and_then(|p| p.parse().ok()) else {
+            continue;
+        };
+        if let Ok(v) = nirulink_proto::contract::call(
+            &e.path(),
+            &nirulink_proto::contract::dump_request(),
+            Duration::from_millis(500),
+        ) {
+            if let Some(d) = nirulink_proto::contract::Dump::from_value(&v) {
+                out.push((pid, d));
+            }
+        }
+    }
+    out
+}
+
+fn state_of<'a>(
+    d: &'a [(u32, nirulink_proto::contract::Dump)],
+    app: &str,
+) -> Option<&'a serde_json::Value> {
+    d.iter()
+        .find(|(_, d)| d.app == app)
+        .map(|(_, d)| &d.windows[0].state)
+}
+
+fn clipboard(display: &str) -> String {
+    Command::new("xclip")
+        .args(["-selection", "clipboard", "-o"])
+        .env("DISPLAY", display)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+fn set_clipboard(display: &str, text: &str) {
+    use std::io::Write as _;
+    let mut c = Command::new("xclip")
+        .args(["-selection", "clipboard", "-i"])
+        .env("DISPLAY", display)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    c.wait().unwrap();
+    wait("clipboard set", 5, || clipboard(display) == text);
+}
+
+#[test]
+#[ignore = "needs Xvfb, xclip, ffmpeg, mpv, NIRUWM_BIN, NIRUTERM_BIN and NPLAY_BIN"]
+fn content_moves_between_two_displays() {
+    let niruwm = PathBuf::from(std::env::var("NIRUWM_BIN").expect("NIRUWM_BIN"));
+    let niruterm = PathBuf::from(std::env::var("NIRUTERM_BIN").expect("NIRUTERM_BIN"));
+    let nplay = PathBuf::from(std::env::var("NPLAY_BIN").expect("NPLAY_BIN"));
+    let displays =
+        std::env::var("NIRULINK_E2E_CONTENT_DISPLAYS").unwrap_or_else(|_| ":104 :105".into());
+    let mut displays = displays.split_whitespace();
+    let (sd, td) = (displays.next().unwrap(), displays.next().unwrap());
+    let dir = std::env::temp_dir().join(format!("nirulink-e2c-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join("proj/alpha")).unwrap();
+    std::fs::create_dir_all(home.join("Music")).unwrap();
+    // The programs, found on PATH like on a NIRUX machine.
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(&niruterm, bin.join("niruterm")).unwrap();
+    std::os::unix::fs::symlink(&nplay, bin.join("nplay")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    // Two minutes of a tone, and mpv on a null output.
+    let tone = home.join("Music/tone.ogg");
+    assert!(Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=120"
+        ])
+        .arg(&tone)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(dir.join("mpv")).unwrap();
+    std::fs::write(dir.join("mpv/mpv.conf"), "ao=null\n").unwrap();
+    // Each "host" has its own runtime, config, state and data folders; the
+    // home folder is shared (paths are ~-relative anyway).
+    let side = |s: &str, sub: &str| dir.join(s).join(sub);
+    for s in ["src", "tgt"] {
+        for sub in [
+            "run",
+            "config/nirulink",
+            "config/nplay",
+            "state",
+            "data",
+            "cache",
+        ] {
+            std::fs::create_dir_all(side(s, sub)).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(side(s, "run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            side(s, "config/nplay/config.ini"),
+            format!(
+                "[general]\nmusic_dirs = {}\nyoutube_enabled = false\nsr_enabled = false\nnavidrome_enabled = false\nstatistics_enabled = false\ntrack_notifications = false\nmpris_enabled = false\nauto_library_refresh = false\n",
+                home.join("Music").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(side(s, "config/nirulink/trusted"), "nPEER2 name=test\n").unwrap();
+    }
+    let env_of = |c: &mut Command, s: &str, display: &str| {
+        c.env("DISPLAY", display)
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env("MPV_HOME", dir.join("mpv"))
+            .env("XDG_RUNTIME_DIR", side(s, "run"))
+            .env("XDG_CONFIG_HOME", side(s, "config"))
+            .env("XDG_STATE_HOME", side(s, "state"))
+            .env("XDG_DATA_HOME", side(s, "data"))
+            .env("XDG_CACHE_HOME", side(s, "cache"))
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            .env_remove(nirulink_proto::contract::RESTORE_ENV);
+    };
+    let api = FakeLocalApi::start(
+        &dir,
+        Answers {
+            status: status_json("nSELF2", &[("nPEER2", "source", "100.64.0.2", true)]),
+            whois: Some(whois_json("nPEER2", LOGIN, &[])),
+        },
+    );
+    // mpv must not outlive the test, also when it fails.
+    struct Mpv(String);
+    impl Drop for Mpv {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-f", &format!("input-ipc-server={}/", self.0)])
+                .status();
+        }
+    }
+    let _mpv = Mpv(dir.display().to_string());
+    let source = desk(sd, &dir, &niruwm);
+    let target = desk(td, &dir, &niruwm);
+
+    // The source session: a terminal in ~/proj/alpha, and NPLAY in a
+    // terminal playing the tone at 0:30 (seeded through the same restore
+    // path a handoff uses).
+    let mut term = Command::new("niruterm");
+    term.args(["--class", "e2eT"])
+        .current_dir(home.join("proj/alpha"));
+    env_of(&mut term, "src", sd);
+    let _term = Proc(
+        term.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let track = serde_json::json!({"source": "local", "id": "~/Music/tone.ogg", "title": "Tone",
+        "path": "~/Music/tone.ogg", "url": "~/Music/tone.ogg", "kind": "track", "seekable": true, "duration": 120.0});
+    let seed = nirulink_proto::contract::RestoreFile {
+        source: "seed".into(),
+        created: nirulink_proto::contract::now_secs(),
+        apps: vec![(
+            "nplay".into(),
+            serde_json::json!({"v": 1, "current": track, "position": 30.0, "playing": true,
+                "volume": 70.0, "queue": [track], "play_context": [track], "context_index": 0}),
+        )],
+        ..Default::default()
+    }
+    .write(&side("src", "run").join("nirulink/in"), "seed.json")
+    .unwrap();
+    let mut player = Command::new("niruterm");
+    player
+        .args(["--class", "e2eP", "-e", "nplay"])
+        .current_dir(&home);
+    env_of(&mut player, "src", sd);
+    player.env(nirulink_proto::contract::RESTORE_ENV, &seed);
+    let _player = Proc(
+        player
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait("source windows", 10, || {
+        by_instance(&source.c, source.root, "e2eT").is_some()
+            && by_instance(&source.c, source.root, "e2eP").is_some()
+    });
+    let mut playing_at = 0.0;
+    wait("NPLAY plays on the source", 15, || {
+        let d = dumps(&side("src", "run"));
+        state_of(&d, "nplay").is_some_and(|s| {
+            playing_at = s["position"].as_f64().unwrap_or(0.0);
+            s["playing"] == true && playing_at >= 30.0
+        })
+    });
+    set_clipboard(sd, "handed over from the source");
+
+    // serve on the source.
+    let port = free_port();
+    let bind = format!("127.0.0.1:{port}");
+    let serve_log = dir.join("serve.log");
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_nirulink"));
+    serve.arg("serve");
+    env_of(&mut serve, "src", sd);
+    let _serve = Proc(
+        serve
+            .env("NIRULINK_LOCALAPI_SOCKET", &api.path)
+            .env("NIRULINK_TEST_BIND", &bind)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&serve_log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait("serve listening", 10, || {
+        std::fs::read_to_string(&serve_log).is_ok_and(|l| l.contains("listening on"))
+    });
+
+    let handoff = |extra: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nirulink"));
+        c.args(["handoff", "source", "--json"]).args(extra);
+        env_of(&mut c, "tgt", td);
+        let out = c
+            .env("NIRULINK_LOCALAPI_SOCKET", &api.path)
+            .env("NIRULINK_TEST_PEER", &bind)
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        (out.status.code().unwrap_or(-1), events, text)
+    };
+
+    // A dry run names the content it would restore.
+    let (code, events, text) = handoff(&["--dry-run"]);
+    assert_eq!(code, 0, "{text}");
+    let would: Vec<&str> = events
+        .iter()
+        .filter(|e| e["event"] == "would-restore")
+        .filter_map(|e| e["app"].as_str())
+        .collect();
+    assert!(
+        would.contains(&"nplay") && would.contains(&"niruterm"),
+        "{text}"
+    );
+    assert!(would.contains(&"clipboard"), "{text}");
+
+    // The handoff.
+    let (code, events, text) = handoff(&[]);
+    let log = || std::fs::read_to_string(&serve_log).unwrap_or_default();
+    assert_eq!(code, 0, "{text}\n{}", log());
+    let started = events.iter().find(|e| e["event"] == "started").unwrap();
+    let done = events.iter().find(|e| e["event"] == "done").unwrap();
+    println!(
+        "content handoff: snapshot {} ms, windows placed {} ms, all windows mapped {} ms",
+        started["snapshot_ms"], started["placed_ms"], done["total_ms"]
+    );
+    assert!(started["placed_ms"].as_u64().unwrap() < 500, "{text}");
+    let mut apps: Vec<&str> = done["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a.as_str())
+        .collect();
+    apps.sort();
+    assert_eq!(apps, vec!["niruterm", "niruterm", "nplay"], "{text}");
+    wait("target windows", 10, || {
+        by_instance(&target.c, target.root, "e2eT").is_some()
+            && by_instance(&target.c, target.root, "e2eP").is_some()
+    });
+
+    // NPLAY plays on the target from where the source was, and the source
+    // paused.
+    let mut target_at = 0.0;
+    // (It reports 0:00 for a moment while mpv loads, then the second.)
+    wait("NPLAY plays on the target at the second", 15, || {
+        let d = dumps(&side("tgt", "run"));
+        state_of(&d, "nplay").is_some_and(|s| {
+            target_at = s["position"].as_f64().unwrap_or(0.0);
+            s["playing"] == true && target_at >= playing_at
+        })
+    });
+    let mut source_at = 0.0;
+    wait("NPLAY paused on the source", 10, || {
+        let d = dumps(&side("src", "run"));
+        state_of(&d, "nplay").is_some_and(|s| {
+            source_at = s["position"].as_f64().unwrap_or(0.0);
+            s["playing"] == false
+        })
+    });
+    println!("NPLAY: source paused at {source_at:.1} s, target playing at {target_at:.1} s");
+    assert!(
+        target_at < source_at + 10.0,
+        "source {source_at}, target {target_at}"
+    );
+    assert!(log().contains("told to pause"), "{}", log());
+
+    // The terminal opened in ~/proj/alpha (its shell is there), the other
+    // one in the folder of its source (home).
+    let tgt = dumps(&side("tgt", "run"));
+    let mut cwds: Vec<String> = tgt
+        .iter()
+        .filter(|(_, d)| d.app == "niruterm")
+        .filter_map(|(_, d)| d.windows[0].state["cwd"].as_str().map(String::from))
+        .collect();
+    cwds.sort();
+    assert_eq!(cwds, vec!["~", "~/proj/alpha"], "{tgt:?}");
+    let wt = by_instance(&target.c, target.root, "e2eT").unwrap();
+    let tpid = u32s(&target.c, wt, "_NET_WM_PID")[0];
+    let shell: u32 = std::fs::read_to_string(format!("/proc/{tpid}/task/{tpid}/children"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{shell}/cwd")).unwrap(),
+        home.join("proj/alpha")
+    );
+
+    // The clipboard came over.
+    wait("clipboard on the target", 5, || {
+        clipboard(td) == "handed over from the source"
+    });
+
+    // A secret on the clipboard stays on the source (only the clipboard is
+    // asked for: no windows start).
+    set_clipboard(sd, "ghp_0123456789abcdefghijABCDEFGHIJ012345");
+    let before = u32s(&target.c, target.root, "_NET_CLIENT_LIST").len();
+    let (code, events, text) = handoff(&["--only", "clipboard"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "clipboard" && e["set"] == false),
+        "{text}"
+    );
+    assert_eq!(clipboard(td), "handed over from the source");
+    assert_eq!(
+        u32s(&target.c, target.root, "_NET_CLIENT_LIST").len(),
+        before
+    );
+    // Only the kind of secret is named, never the secret.
+    assert!(log().contains("clipboard held back"), "{}", log());
+    assert!(
+        !log().contains("0123456789abcdefghij") && !text.contains("0123456789abcdefghij"),
+        "the secret reached the log"
+    );
+
+    // Tidy up: the target's programs, then the servers.
+    for w in u32s(&target.c, target.root, "_NET_CLIENT_LIST") {
+        if let Some(pid) = u32s(&target.c, w, "_NET_WM_PID").first() {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+    // xclip leaves with its X server.
+    drop(target);
+    drop(source);
     let _ = std::fs::remove_dir_all(&dir);
 }

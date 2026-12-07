@@ -7,11 +7,14 @@
 //! [`Message::Unknown`], so an older peer can talk to a newer one; `v` in
 //! [`Hello`] and [`Snapshot`] says which version each side speaks.
 //!
-//! The crate has no I/O policy of its own (no sockets, no threads) so that
-//! apps can implement the app contract later without the daemon.
+//! The crate has no I/O policy of its own for the machine-to-machine side
+//! (no sockets, no threads). The app contract, which apps implement without
+//! the daemon, is in [`contract`]: one self-contained file apps may copy.
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
+
+pub mod contract;
 
 /// The protocol version this crate speaks.
 pub const VERSION: u32 = 1;
@@ -45,9 +48,10 @@ pub enum Message {
 #[serde(default)]
 pub struct Hello {
     pub v: u32,
-    /// Layers wanted: `"layout"` (this version) and later `"apps"`, `"files"`.
+    /// Layers wanted: `"layout"`, `"apps"`, `"clipboard"` (and later
+    /// `"files"`). A source sends only what is asked for.
     pub want: Vec<String>,
-    /// App categories to include or leave out (later versions).
+    /// Categories to include or leave out ([`category`]).
     pub only: Vec<String>,
     pub except: Vec<String>,
     /// The target's own name, for the source's log. Informational only: the
@@ -62,10 +66,149 @@ pub struct Snapshot {
     pub v: u32,
     pub source: SourceInfo,
     pub layout: Layout,
-    /// App-layer state (later versions).
+    /// App-layer state: one [`AppState`] per window of a contract app.
+    /// Kept as raw values so one odd entry cannot spoil the snapshot; read
+    /// them with [`Snapshot::app_states`].
     pub apps: Vec<serde_json::Value>,
-    /// Files the app layer refers to (later versions).
+    /// Files the app layer refers to, `~`-relative. `sha256` is filled by
+    /// the files layer; this version sends path and size.
     pub paths: Vec<PathEntry>,
+    /// The source's clipboard, after the secret filter (optional, newer
+    /// sources only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<Box<Clipboard>>,
+}
+
+impl Snapshot {
+    /// The app states that parse; others are skipped.
+    pub fn app_states(&self) -> Vec<AppState> {
+        self.apps
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .filter(|a: &AppState| !a.app.is_empty())
+            .collect()
+    }
+}
+
+/// The state of one window of a contract app on the source.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    /// The app's contract name (`nplay`, `niruterm`, …).
+    pub app: String,
+    /// The process that answered (informational; the source's `DONE`
+    /// handling refers to it).
+    pub pid: u32,
+    /// The process of the window it belongs to (the same, or a terminal
+    /// the app runs in).
+    pub window_pid: u32,
+    /// The window, when the app named one.
+    pub wid: u32,
+    /// How many processes below the window's process the app runs (0: it
+    /// is the window's own process). Restore order: outermost first.
+    pub depth: u32,
+    pub state: serde_json::Value,
+}
+
+/// The clipboard (`CLIPBOARD` selection) of the source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clipboard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// MIME type and base64 data of an image (PNG), when cheap to send.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<ClipImage>,
+    /// Why the clipboard was held back (the secret filter), for the log.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub withheld: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipImage {
+    pub mime: String,
+    pub base64: String,
+}
+
+/// The category a program belongs to, for `--only` and `--except`.
+/// `program` is a command's first word (any path) or a window class.
+pub fn category(program: &str) -> &'static str {
+    let name = program
+        .rsplit('/')
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "nplay" | "niruamp" | "mpv" | "spotify" => "music",
+        "niruterm" | "kitty" | "xterm" | "alacritty" | "foot" | "st" | "urxvt" | "wezterm" => {
+            "terminal"
+        }
+        "nirunote" => "notes",
+        "nirufm" | "pcmanfm" | "thunar" | "nautilus" => "files",
+        "helium" | "chromium" | "google-chrome" | "firefox" | "brave" | "brave-browser" => {
+            "browser"
+        }
+        "nirueditview" => "documents",
+        "nirupres" => "presentations",
+        _ => "other",
+    }
+}
+
+/// Every category name `--only` and `--except` accept.
+pub const CATEGORIES: &[&str] = &[
+    "music",
+    "terminal",
+    "notes",
+    "files",
+    "browser",
+    "documents",
+    "presentations",
+    "clipboard",
+    "other",
+];
+
+/// Whether `--only`/`--except` let a category through.
+pub fn wanted(category: &str, only: &[String], except: &[String]) -> bool {
+    (only.is_empty() || only.iter().any(|o| o == category)) && !except.iter().any(|e| e == category)
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Decode standard base64; `None` on anything else.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in s.bytes() {
+        let v = B64.iter().position(|&c| c == b)? as u32;
+        acc = acc << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// About the source machine. Informational.
@@ -167,6 +310,10 @@ pub struct Done {
     pub keep: bool,
     /// Lock the source now that the handoff succeeded.
     pub lock_source: bool,
+    /// Source processes (`AppState::pid`) whose state the target restored:
+    /// these get `handoff.done` (and pause, unless `keep`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restored_apps: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,7 +451,19 @@ mod tests {
                     locked: false,
                 },
                 layout: sample_layout(),
-                apps: vec![],
+                apps: vec![serde_json::to_value(AppState {
+                    app: "nplay".into(),
+                    pid: 7,
+                    window_pid: 6,
+                    depth: 1,
+                    state: serde_json::json!({"position": 42.0}),
+                    ..Default::default()
+                })
+                .unwrap()],
+                clipboard: Some(Box::new(Clipboard {
+                    text: Some("hello".into()),
+                    ..Default::default()
+                })),
                 paths: vec![PathEntry {
                     path: "~/x.md".into(),
                     sha256: "ab".into(),
@@ -320,6 +479,7 @@ mod tests {
                 }],
                 keep: true,
                 lock_source: false,
+                restored_apps: vec![7],
             }),
             Message::error("busy", "try again"),
         ];
@@ -383,6 +543,61 @@ mod tests {
             v
         };
         assert!(read_frame::<_, Message>(&mut &missing_op[..], MAX_FRAME).is_err());
+    }
+
+    #[test]
+    fn app_states_parse_leniently_and_old_snapshots_still_read() {
+        let s: Snapshot = serde_json::from_str(
+            r#"{"v":1,"apps":[{"app":"nplay","pid":3,"state":{"a":1},"new":1},{"pid":4},7],"paths":[]}"#,
+        )
+        .unwrap();
+        let a = s.app_states();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].app, "nplay");
+        assert_eq!(a[0].state["a"], 1);
+        assert!(s.clipboard.is_none());
+        // A snapshot without the new fields still serialises as before.
+        let text = serde_json::to_string(&Snapshot::default()).unwrap();
+        assert!(!text.contains("clipboard"));
+        let text = serde_json::to_string(&Done::default()).unwrap();
+        assert!(!text.contains("restored_apps"));
+    }
+
+    #[test]
+    fn categories_and_filters() {
+        assert_eq!(category("/usr/bin/nplay"), "music");
+        assert_eq!(category("NIRUTERM"), "terminal");
+        assert_eq!(category("nirunote"), "notes");
+        assert_eq!(category("Helium"), "browser");
+        assert_eq!(category("gimp"), "other");
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(wanted("music", &[], &[]));
+        assert!(wanted("music", &v(&["music", "notes"]), &[]));
+        assert!(!wanted("terminal", &v(&["music"]), &[]));
+        assert!(!wanted("browser", &[], &v(&["browser"])));
+        for c in CATEGORIES {
+            assert!(wanted(c, &[], &[]));
+        }
+    }
+
+    #[test]
+    fn base64_round_trips() {
+        for data in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            &[0, 255, 128, 7],
+        ] {
+            let e = base64_encode(data);
+            assert_eq!(base64_decode(&e).unwrap(), data);
+        }
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert!(base64_decode("a$b").is_none());
     }
 
     #[test]

@@ -28,6 +28,10 @@ nirulink handoff void3              # take the layout of void3
 nirulink handoff void3 --dry-run    # print what would start, change nothing
 nirulink handoff void3 --workspace 5   # everything on workspace 5
 nirulink handoff void3 --json       # progress as JSON lines (bar, launcher)
+nirulink handoff void3 --only music,terminal   # only these categories
+nirulink handoff void3 --except clipboard      # everything but these
+nirulink handoff void3 --keep       # leave the source playing
+nirulink handoff void3 --detach-remote   # tmux terminals: the folder only
 nirulink serve                      # the session service (niruwm-session starts it)
 ```
 
@@ -35,10 +39,57 @@ nirulink serve                      # the session service (niruwm-session starts
 (listed, for example `skipped: nirusid (not installed)`), and 1 when nothing
 was restored (peer offline, not trusted, no session).
 
-The source is never changed: no window is closed there. Options of the full
-design that this version does not have yet (`--only`, `--except`,
-`--lock-source`, `--back`, `--allow-locked`) are refused with a clear
-message instead of being ignored.
+The source never closes a window. When the handoff is done, the apps whose
+content came over hear it, and media pauses there (`--keep` leaves it as it
+is). Options of the full design that this version does not have yet
+(`--lock-source`, `--back`, `--allow-locked`, `--with-theme`) are refused
+with a clear message instead of being ignored.
+
+Categories for `--only` and `--except`: music, terminal, notes, files,
+browser, documents, presentations, clipboard, other.
+
+## What comes over
+
+- **The layout:** every window, on the same workspace and screen, floating
+  windows at their place, the shown workspaces and the focus.
+- **The content** of apps that implement the app contract: NPLAY (the track
+  at its second, play or pause, the queue, the context, the volume),
+  NIRUAMP (the same, through its NPLAY service), NIRUTERM (the folder; a
+  tmux session is attached again over SSH, `ssh -t SOURCE tmux attach -t
+  NAME`, or with `--detach-remote` the folder only) and NIRUNOTE (the open
+  note and the cursor). Terminal scrollback is never sent.
+- **The clipboard** (text, or a PNG picture up to 4 MB), after the secret
+  filter on the source: a password manager's hint
+  (`x-kde-passwordManagerHint`), private keys, known token formats,
+  `password=`-style assignments and high-entropy words are held back. In
+  `~/.config/nirulink/config`: `clipboard = off`, `clipboard_image = off`,
+  `clipboard_max_kib = 1024`, `clipboard_entropy = 3.5` (or `off`),
+  `clipboard_deny = word, word`. The target sets it with `xclip` (or `xsel`).
+
+## The app contract
+
+An app takes part with two small pieces, both in
+`nirulink-proto/src/contract.rs` (one self-contained file: the standard
+library and `serde_json`; apps copy it or depend on the crate):
+
+- `contract::serve(handler)` listens on
+  `$XDG_RUNTIME_DIR/nirulink/app/PID.sock` (0700 folder, 0600 socket) on one
+  thread blocked in `accept`. `serve` finds it through the window's
+  `_NET_WM_PID` (or a child of it, such as a player in a terminal), asks
+  every app in parallel with `handoff.dump` and cuts off at 300 ms (an app
+  answers within 150 ms and under 1 MiB; a late one is restored as layout
+  only). After DONE it sends `handoff.done` (with `pause`) to the apps whose
+  state was taken. Frames are the same `u32` length plus JSON.
+- `contract::take_restore(APP)` at the start of `main`: the target starts
+  each program with `NIRULINK_RESTORE` naming a private file (0600, in
+  `$XDG_RUNTIME_DIR/nirulink/in/`, valid for 120 s) with the states for it
+  and for programs it starts itself (a terminal running NPLAY); each takes
+  its own entry and hands the rest on, so the state is in place before the
+  first frame. `handoff.restore` over the socket exists for running apps.
+
+File references in a dump are `~`-relative; `serve` passes on only regular
+files whose real place is under `~` (size filled in, at most 4096), for the
+files layer.
 
 ## How it works
 

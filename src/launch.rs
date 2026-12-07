@@ -38,10 +38,6 @@ pub fn resolve(program: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
-extern "C" {
-    static environ: *const *const libc::c_char;
-}
-
 impl Gate {
     pub fn new() -> Result<Self> {
         let mut fds = [0i32; 2];
@@ -57,14 +53,45 @@ impl Gate {
     }
 
     /// Fork `argv` (its program already resolved to `exe`) in `cwd`, in a
-    /// session of its own with standard input and output on /dev/null. It
+    /// session of its own with standard input and output on /dev/null, with
+    /// this process's environment plus `env` (which replaces variables of
+    /// the same name; a stale `NIRULINK_RESTORE` is never passed on). It
     /// starts when the gate opens. Returns its process id.
     ///
     /// Must be called while the process has one thread: everything the child
     /// does between `fork` and `exec` is async-signal-safe, and every
     /// allocation happens before the fork.
-    pub fn spawn(&mut self, exe: &Path, argv: &[String], cwd: &Path) -> Result<u32> {
+    pub fn spawn(
+        &mut self,
+        exe: &Path,
+        argv: &[String],
+        cwd: &Path,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<u32> {
         let exe = CString::new(exe.as_os_str().as_bytes())?;
+        let mut vars: Vec<CString> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let k = k.as_bytes();
+            if k == nirulink_proto::contract::RESTORE_ENV.as_bytes()
+                || env.iter().any(|(e, _)| e.as_bytes() == k)
+            {
+                continue;
+            }
+            let mut kv = k.to_vec();
+            kv.push(b'=');
+            kv.extend_from_slice(v.as_bytes());
+            if let Ok(c) = CString::new(kv) {
+                vars.push(c);
+            }
+        }
+        for (k, v) in env {
+            let mut kv = k.as_bytes().to_vec();
+            kv.push(b'=');
+            kv.extend_from_slice(v.as_bytes());
+            vars.push(CString::new(kv)?);
+        }
+        let mut envp: Vec<*const libc::c_char> = vars.iter().map(|v| v.as_ptr()).collect();
+        envp.push(std::ptr::null());
         let args: Vec<CString> = argv
             .iter()
             .map(|a| CString::new(a.as_bytes()))
@@ -107,7 +134,7 @@ impl Gate {
                     }
                 }
                 libc::close(read_fd);
-                libc::execve(exe.as_ptr(), argp.as_ptr(), environ);
+                libc::execve(exe.as_ptr(), argp.as_ptr(), envp.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -181,13 +208,20 @@ mod tests {
             vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                format!("echo $$ > {}", mark(n).display()),
+                format!("echo $$ $NIRULINK_T > {}", mark(n).display()),
             ]
         };
         let sh = resolve("sh").unwrap();
 
         let mut gate = Gate::new().unwrap();
-        let pid = gate.spawn(&sh, &touch("opened"), &dir).unwrap();
+        let pid = gate
+            .spawn(
+                &sh,
+                &touch("opened"),
+                &dir,
+                &[("NIRULINK_T", "yes".as_ref())],
+            )
+            .unwrap();
         std::thread::sleep(Duration::from_millis(150));
         assert!(!mark("opened").exists(), "ran before the gate opened");
         gate.open().unwrap();
@@ -198,15 +232,15 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(20));
         // The program is the forked process itself: the pid NIRUWM sees.
-        let ran_as: u32 = std::fs::read_to_string(mark("opened"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let said = std::fs::read_to_string(mark("opened")).unwrap();
+        let mut said = said.split_whitespace();
+        let ran_as: u32 = said.next().unwrap().parse().unwrap();
         assert_eq!(ran_as, pid);
+        // It got the extra environment.
+        assert_eq!(said.next(), Some("yes"));
 
         let mut gate = Gate::new().unwrap();
-        gate.spawn(&sh, &touch("dropped"), &dir).unwrap();
+        gate.spawn(&sh, &touch("dropped"), &dir, &[]).unwrap();
         drop(gate);
         std::thread::sleep(Duration::from_millis(200));
         assert!(

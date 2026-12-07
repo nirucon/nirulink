@@ -10,16 +10,17 @@
 //! machine's Tailscale addresses. Every connection is checked with `whois`
 //! before a byte of the session leaves (see `trust::decide`).
 
-use crate::localapi;
 use crate::trust::{self, Trusted};
 use crate::wm::Wm;
 use crate::Result;
-use nirulink_proto::{self as proto, Message, Snapshot, SourceInfo};
+use crate::{apps, clipboard, localapi};
+use nirulink_proto::{self as proto, contract, Message, Snapshot, SourceInfo};
+use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 
 const MAX_WORKERS: usize = 2;
@@ -201,6 +202,13 @@ pub fn run(args: &[String]) -> Result<i32> {
     if !args.is_empty() {
         return Err("usage: nirulink serve".into());
     }
+    // One malloc arena for every thread: a handoff's short-lived threads
+    // would otherwise each keep one, and serve idles under 3 MB.
+    #[cfg(target_env = "gnu")]
+    // SAFETY: plain call before any thread exists.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
     // First of all, so a SIGHUP from `nirulink trust` can never end us.
     let hup = Hup::new()?;
     // The session's X connection: when it closes, the session is over.
@@ -346,6 +354,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                         if let Err(e) = serve_one(stream, peer) {
                             log(&format!("{peer}: {e}"));
                         }
+                        // Give the handoff's memory back: serve idles small.
+                        #[cfg(target_env = "gnu")]
+                        // SAFETY: plain call; glibc trims its own heaps.
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
                         count.fetch_sub(1, Ordering::SeqCst);
                     });
                 if spawned.is_err() {
@@ -399,6 +413,8 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             return Err(format!("expected hello, got {other:?}").into());
         }
     };
+    let want = |layer: &str| hello.want.iter().any(|w| w == layer);
+    let deadline = Instant::now() + contract::DUMP_DEADLINE;
     let layout = match Wm::connect().and_then(|wm| wm.dump()) {
         Ok(l) => l,
         Err(e) => {
@@ -406,6 +422,40 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             return Err(e);
         }
     };
+    // The app layer: every contract app behind a window, asked in
+    // parallel; the clipboard is read on this thread meanwhile.
+    let found: Vec<apps::Found> = if want("apps") {
+        let pids: HashSet<u32> = layout.windows.iter().filter_map(|w| w.pid).collect();
+        apps::find_with(&contract::socket_dir(), &pids, apps::parent)
+            .into_iter()
+            .filter(|f| {
+                let c = proto::category(&f.exe);
+                c == "other" || proto::wanted(c, &hello.only, &hello.except)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let read_clip = want("clipboard") && proto::wanted("clipboard", &hello.only, &hello.except);
+    let (dumps, clip) = apps::dump_all_with(&found, deadline, || {
+        if !read_clip {
+            return None;
+        }
+        let filter = clipboard::Filter::load(&trust::config_dir());
+        clipboard::read(&filter, deadline).ok().flatten()
+    });
+    let dumps: Vec<_> = dumps
+        .into_iter()
+        .filter(|(_, d)| {
+            let c = proto::category(&d.app);
+            c == "other" || proto::wanted(c, &hello.only, &hello.except)
+        })
+        .collect();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let paths = home
+        .map(|h| apps::checked_paths(&dumps, &h))
+        .unwrap_or_default();
+    let app_states = apps::states(&dumps, &layout);
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
     let snapshot = Snapshot {
@@ -417,22 +467,40 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             locked: false,
         },
         layout,
-        apps: Vec::new(),
-        paths: Vec::new(),
+        apps: app_states,
+        paths,
+        clipboard: clip.clone().map(Box::new),
     };
     proto::write_frame(&mut stream, &Message::Snapshot(snapshot))?;
+    let clip_note = match &clip {
+        Some(c) if !c.withheld.is_empty() => format!(", clipboard held back: {}", c.withheld),
+        Some(c) if c.image.is_some() => ", the clipboard picture".into(),
+        Some(_) => ", the clipboard text".into(),
+        None => String::new(),
+    };
     log(&format!(
-        "sent the layout ({windows} window(s), protocol {}) to {who_name}",
+        "sent the session ({windows} window(s), {} app state(s) of {} app(s){clip_note}, protocol {}) to {who_name}",
+        dumps.iter().map(|(_, d)| d.windows.len()).sum::<usize>(),
+        found.len(),
         hello.v.min(proto::VERSION)
     ));
 
     stream.set_read_timeout(Some(DONE_TIMEOUT))?;
     match proto::read_frame::<_, Message>(&mut stream, proto::MAX_HELLO) {
         Ok(Message::Done(done)) => {
+            // Source side-effects: the apps whose state the target took
+            // hear it; media pauses unless the user said --keep. Nothing is
+            // ever closed here.
+            let told = apps::done(&found, &done.restored_apps, &peer_id.name, !done.keep);
             log(&format!(
-                "handoff to {who_name} done: {} restored, {} skipped",
+                "handoff to {who_name} done: {} restored, {} skipped; {told} app(s) {}",
                 done.restored.len(),
-                done.skipped.len()
+                done.skipped.len(),
+                if done.keep {
+                    "told (kept as they were)"
+                } else {
+                    "told to pause"
+                }
             ));
         }
         Ok(_) | Err(_) => log(&format!("{who_name} did not report the end of the handoff")),
