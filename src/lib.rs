@@ -2,6 +2,7 @@
 //! tailnet (`nirux handoff HOST`). See README.md for the model and the
 //! security notes.
 
+pub mod browser;
 pub mod handoff;
 pub mod launch;
 pub mod localapi;

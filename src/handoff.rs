@@ -9,9 +9,12 @@
 //! 4. Fork every program behind a gate, register one NIRUWM placement per
 //!    window (process id, class, instance, workspace, rectangle), open the
 //!    gate. Each window maps straight into its place.
-//! 5. Wait for the windows (bounded), tell the source DONE, exit 0 (all),
+//! 5. Browsers with the NIRULINK extension: their windows are opened by the
+//!    browser itself, with their tabs, each placed by NIRUWM (`browser`).
+//! 6. Wait for the windows (bounded), tell the source DONE, exit 0 (all),
 //!    2 (partly) or 1 (nothing).
 
+use crate::browser;
 use crate::launch::{self, Gate};
 use crate::localapi;
 use crate::trust::{self, Trusted};
@@ -174,6 +177,41 @@ pub fn plan(
     plan
 }
 
+/// Map each browser's windows onto this machine's screens and workspaces,
+/// the same way as every other window.
+fn map_browsers(
+    source: &Layout,
+    local: &Layout,
+    workspace: Option<u32>,
+    browsers: Vec<browser::Restore>,
+) -> Vec<browser::Restore> {
+    browsers
+        .into_iter()
+        .map(|mut b| {
+            let only = Layout {
+                monitors: source.monitors.clone(),
+                focused_monitor: source.focused_monitor,
+                windows: b
+                    .windows
+                    .iter()
+                    .map(|(_, w)| Window {
+                        command: Some(vec!["browser".into()]),
+                        ..w.clone()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let p = plan(&only, local, workspace, |_| Some(PathBuf::from("/")));
+            let mapped = p.launches.into_iter().flat_map(|l| l.windows);
+            for ((_, w), m) in b.windows.iter_mut().zip(mapped) {
+                w.monitor = m.monitor;
+                w.tag = m.tag;
+            }
+            b
+        })
+        .collect()
+}
+
 /// Progress, as text or as JSON lines.
 struct Report {
     json: bool,
@@ -291,7 +329,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         &mut stream,
         &Message::Hello(Hello {
             v: proto::VERSION,
-            want: vec!["layout".into()],
+            want: vec!["layout".into(), "browser".into()],
             target: status.self_.display_name(),
             ..Default::default()
         }),
@@ -329,10 +367,14 @@ pub fn run(args: &[String]) -> Result<i32> {
         serde_json::json!({ "windows": snapshot.layout.windows.len(), "source": snapshot.source }),
     );
 
-    // 3. Plan against this machine's screens.
+    // 3. Plan against this machine's screens. Browser windows the
+    // browser restores itself leave the layout layer.
     let local_wm = Wm::connect()?;
     let local = local_wm.dump()?;
-    let plan = plan(&snapshot.layout, &local, o.workspace, launch::resolve);
+    let (layout, browsers, browser_skipped) = browser::split(&snapshot);
+    let mut plan = plan(&layout, &local, o.workspace, launch::resolve);
+    plan.skipped.extend(browser_skipped);
+    let browsers = map_browsers(&snapshot.layout, &local, o.workspace, browsers);
     for s in &plan.skipped {
         r.event(
             "skipped",
@@ -353,6 +395,20 @@ pub fn run(args: &[String]) -> Result<i32> {
                         if w.floating { " (floating)" } else { "" }
                     ),
                     serde_json::json!({ "argv": l.argv, "monitor": w.monitor, "tag": w.tag, "floating": w.floating }),
+                );
+            }
+        }
+        for b in &browsers {
+            for (state, w) in &b.windows {
+                r.event(
+                    "would-open",
+                    &format!(
+                        "would open {} on screen {} workspace {}",
+                        browser::label(&b.browser, state),
+                        w.monitor + 1,
+                        w.tag + 1
+                    ),
+                    serde_json::json!({ "browser": b.browser, "tabs": state.tabs.len(), "monitor": w.monitor, "tag": w.tag }),
                 );
             }
         }
@@ -426,7 +482,47 @@ pub fn run(args: &[String]) -> Result<i32> {
         }),
     );
 
-    // 5. Wait for the windows.
+    // 5. Browsers open their own windows, with their tabs.
+    for b in &browsers {
+        let outcome = match browser::restore(&local_wm, b, o.timeout) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                for (state, _) in &b.windows {
+                    skipped.push(Skipped {
+                        what: browser::label(&b.browser, state),
+                        reason: e.to_string(),
+                    });
+                }
+                continue;
+            }
+        };
+        for note in &outcome.notes {
+            r.event("note", note, serde_json::json!({}));
+        }
+        r.event(
+            "browser",
+            &format!(
+                "{}: {} window(s) asked for after {} ms.",
+                if b.browser.is_empty() {
+                    "browser"
+                } else {
+                    &b.browser
+                },
+                outcome.expected.len(),
+                r.ms()
+            ),
+            serde_json::json!({
+                "browser": b.browser,
+                "windows": outcome.expected.len(),
+                "tabs": b.windows.iter().map(|(s, _)| s.tabs.len()).sum::<usize>(),
+                "browser_ms": r.ms(),
+            }),
+        );
+        expected.extend(outcome.expected);
+        skipped.extend(outcome.skipped);
+    }
+
+    // 6. Wait for the windows.
     let deadline = Instant::now() + o.timeout;
     let mut restored: Vec<String> = Vec::new();
     let mut seen = before;

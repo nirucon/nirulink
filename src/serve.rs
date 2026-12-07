@@ -362,6 +362,14 @@ fn hostname() -> String {
         .unwrap_or_default()
 }
 
+/// Does the target want `layer` (`"browser"`, …)? An older target asks
+/// for the layout only and gets only that.
+fn wants(hello: &proto::Hello, layer: &str) -> bool {
+    (hello.want.iter().any(|w| w == layer || w == "apps"))
+        && !hello.except.iter().any(|e| e == layer)
+        && (hello.only.is_empty() || hello.only.iter().any(|o| o == layer))
+}
+
 /// One connection: identity, HELLO, SNAPSHOT, DONE.
 fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -399,13 +407,28 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             return Err(format!("expected hello, got {other:?}").into());
         }
     };
-    let layout = match Wm::connect().and_then(|wm| wm.dump()) {
+    let mut layout = match Wm::connect().and_then(|wm| wm.dump()) {
         Ok(l) => l,
         Err(e) => {
             let _ = proto::write_frame(&mut stream, &Message::error("no-session", e.to_string()));
             return Err(e);
         }
     };
+    // Browsers with the NIRULINK extension are asked even when the target
+    // does not want them: their answer is what blanks the titles of
+    // private windows in the layout.
+    let browsers = crate::browser::dump_all(&mut layout);
+    let apps = if wants(&hello, "browser") {
+        browsers
+    } else {
+        Vec::new()
+    };
+    let tabs: usize = apps
+        .iter()
+        .filter_map(|a| a["windows"].as_array())
+        .flatten()
+        .filter_map(|w| w["state"]["tabs"].as_array().map(Vec::len))
+        .sum();
     let windows = layout.windows.len();
     let wm_name = layout.wm.clone();
     let snapshot = Snapshot {
@@ -417,12 +440,17 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
             locked: false,
         },
         layout,
-        apps: Vec::new(),
+        apps,
         paths: Vec::new(),
     };
     proto::write_frame(&mut stream, &Message::Snapshot(snapshot))?;
     log(&format!(
-        "sent the layout ({windows} window(s), protocol {}) to {who_name}",
+        "sent the layout ({windows} window(s){}, protocol {}) to {who_name}",
+        if tabs > 0 {
+            format!(", {tabs} browser tab(s)")
+        } else {
+            String::new()
+        },
         hello.v.min(proto::VERSION)
     ));
 
@@ -442,6 +470,34 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn layers_are_sent_only_when_wanted() {
+        let hello = |want: &[&str], only: &[&str], except: &[&str]| super::proto::Hello {
+            want: want.iter().map(|s| s.to_string()).collect(),
+            only: only.iter().map(|s| s.to_string()).collect(),
+            except: except.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(!super::wants(&hello(&["layout"], &[], &[]), "browser"));
+        assert!(super::wants(
+            &hello(&["layout", "browser"], &[], &[]),
+            "browser"
+        ));
+        assert!(super::wants(
+            &hello(&["layout", "apps"], &[], &[]),
+            "browser"
+        ));
+        assert!(!super::wants(
+            &hello(&["apps"], &[], &["browser"]),
+            "browser"
+        ));
+        assert!(!super::wants(&hello(&["apps"], &["music"], &[]), "browser"));
+        assert!(super::wants(
+            &hello(&["apps"], &["browser"], &[]),
+            "browser"
+        ));
+    }
+
     #[test]
     fn the_bind_retry_backs_off_to_five_minutes() {
         let mut r = 0;

@@ -7,8 +7,11 @@
 //! [`Message::Unknown`], so an older peer can talk to a newer one; `v` in
 //! [`Hello`] and [`Snapshot`] says which version each side speaks.
 //!
-//! The crate has no I/O policy of its own (no sockets, no threads) so that
-//! apps can implement the app contract later without the daemon.
+//! The crate has no I/O policy of its own (no threads, no daemon) so that
+//! apps can implement the app contract without the daemon; [`browser`] adds
+//! a std-only client for the browser host's socket.
+
+pub mod browser;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
