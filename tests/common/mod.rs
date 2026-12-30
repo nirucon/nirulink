@@ -3,6 +3,7 @@
 //! without a tailnet.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -53,6 +54,9 @@ pub struct FakeLocalApi {
     pub path: PathBuf,
     pub answers: Arc<Mutex<Answers>>,
     pub requests: Arc<Mutex<Vec<String>>>,
+    /// `whois` answers for particular addresses (`127.0.0.1:PORT`); any
+    /// other address gets `answers.whois`.
+    pub by_addr: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl FakeLocalApi {
@@ -62,7 +66,12 @@ impl FakeLocalApi {
         let listener = UnixListener::bind(&path).unwrap();
         let answers = Arc::new(Mutex::new(answers));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (a, r) = (Arc::clone(&answers), Arc::clone(&requests));
+        let by_addr: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let (a, r, b) = (
+            Arc::clone(&answers),
+            Arc::clone(&requests),
+            Arc::clone(&by_addr),
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -83,6 +92,11 @@ impl FakeLocalApi {
                 let answers = a.lock().unwrap().clone();
                 let (code, body) = if target == "/localapi/v0/status" {
                     (200, answers.status)
+                } else if let Some(w) = target
+                    .strip_prefix("/localapi/v0/whois?addr=")
+                    .and_then(|addr| b.lock().unwrap().get(addr).cloned())
+                {
+                    (200, w)
                 } else if target.starts_with("/localapi/v0/whois?addr=") {
                     match answers.whois {
                         Some(w) => (200, w),
@@ -102,7 +116,16 @@ impl FakeLocalApi {
             path,
             answers,
             requests,
+            by_addr,
         }
+    }
+
+    /// Answer `whois` for `addr` with `json`.
+    pub fn whois_for(&self, addr: &str, json: &str) {
+        self.by_addr
+            .lock()
+            .unwrap()
+            .insert(addr.to_string(), json.to_string());
     }
 
     pub fn set(&self, answers: Answers) {
