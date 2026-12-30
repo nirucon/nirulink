@@ -253,6 +253,9 @@ fn tabs_move_between_two_throwaway_profiles() {
         let switches = |p| {
             proc_status(p, "voluntary_ctxt_switches") + proc_status(p, "nonvoluntary_ctxt_switches")
         };
+        // The extension reports where pinned tabs are a few seconds after
+        // they load (the pinned-tab sync): let that pass first.
+        std::thread::sleep(Duration::from_secs(6));
         let before = switches(host_pid);
         std::thread::sleep(Duration::from_secs(5));
         let idle = switches(host_pid) - before;

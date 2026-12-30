@@ -25,7 +25,7 @@ jobs:
   e2e-xvfb:
     # Two private Xvfb displays, each with NIRUWM from its main branch
     # (0.39 or later: session-dump and place): the layout layer and the
-    # files layer. The content, browser and combined end-to-end tests need
+    # files layer; and the pinned-tab sync between two serves (Xvfb only). The content, browser and combined end-to-end tests need
     # NIRUTERM 0.4, NPLAY 2.1, mpv and Helium and run locally (README).
     needs: test
     runs-on: ubuntu-latest
@@ -36,7 +36,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y xvfb xterm xfonts-base
       - run: git clone --depth 1 https://github.com/nirucon/niruwm /tmp/niruwm
       - run: cargo build --release --locked --manifest-path /tmp/niruwm/Cargo.toml --bin niruwm
-      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e --test files_e2e -- --ignored --nocapture a_session_moves_between_two_displays files_follow_a_handoff 2>&1 | tee e2e.log
+      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e --test files_e2e --test pins_e2e -- --ignored --nocapture a_session_moves_between_two_displays files_follow_a_handoff pinned_tabs_follow_between_two_machines 2>&1 | tee e2e.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: failure()
