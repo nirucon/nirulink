@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+**Fleet pairing**
+
+- `nirulink trust --fleet` pairs this machine with all your own machines in
+  the tailnet at once, both ways, with one confirmation (`--yes` for
+  scripts, `--list` to only look). The trust anchor is Tailscale's
+  identity: the same login, no tags, not shared in, checked by each side
+  with its own `whois`, and the peer must run NIRULINK and agree. Tagged,
+  shared and other users' nodes are never paired. Pairings made with
+  `nirulink trust HOST` are kept; fleet pairings carry `fleet` in
+  `~/.config/nirulink/trusted` and in `trust --list`.
+- `serve` reads one frame of at most 4 KiB from an unpaired, untagged node
+  of the same login, and answers only a fleet request. `fleet = off` in
+  `~/.config/nirulink/config` turns this off.
+
+**Continue where you were**
+
+- When you come back to a machine (input after 30 s idle, or the unlock),
+  and another paired machine was used since, within `continue_window`
+  minutes (default 30), one notification offers what is new there: the
+  browser tab in front, the NIRUAMP or NPLAY track at its second, the
+  NIRUNOTE note or NIRUEDITVIEW file. Nothing happens until you pick
+  Continue; then the files come through the files layer, the player takes
+  the track at the second it is at, the tab and the document open, and the
+  other machine's player pauses.
+- `continue = on|off` (default on) and `continue_window = MINUTES` (1 to
+  1440, default 30) in `~/.config/nirulink/config`.
+- An X SYNC `IDLETIME` alarm: no polling, serve still at 0 wakeups when idle.
+- New end-to-end tests `fleet_e2e` and `continue_e2e` in CI (mocked
+  Tailscale LocalAPI, private D-Bus and notification server).
+
 ## 0.3.0
 
 **Pinned tabs on every paired machine**

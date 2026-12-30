@@ -33,10 +33,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y xvfb xterm xfonts-base
+      - run: sudo apt-get update && sudo apt-get install -y xvfb xterm xfonts-base xdotool dbus
       - run: git clone --depth 1 https://github.com/nirucon/niruwm /tmp/niruwm
       - run: cargo build --release --locked --manifest-path /tmp/niruwm/Cargo.toml --bin niruwm
-      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e --test files_e2e --test pins_e2e -- --ignored --nocapture a_session_moves_between_two_displays files_follow_a_handoff pinned_tabs_follow_between_two_machines 2>&1 | tee e2e.log
+      - run: NIRUWM_BIN=/tmp/niruwm/target/release/niruwm cargo test --release --locked --test e2e --test files_e2e --test pins_e2e --test fleet_e2e --test continue_e2e -- --ignored --nocapture a_session_moves_between_two_displays files_follow_a_handoff pinned_tabs_follow_between_two_machines the_fleet_pairs_both_ways_on_tailscale_identity the_target_offers_to_continue_and_continues_on_request 2>&1 | tee e2e.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: failure()

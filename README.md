@@ -33,12 +33,21 @@ windows are planned, then the programs start (each with its content), then
 the clipboard is set and the browser opens its windows.
 
 Apart from handoffs, paired machines keep Helium's **pinned tabs** the same
-everywhere, every page once (see [Pinned tabs](#pinned-tabs)).
+everywhere, every page once (see [Pinned tabs](#pinned-tabs)), and when you
+come back to one machine after working on another, it offers to **continue
+where you were** there: the tab, the track at its second, the document (see
+[Continue where you were](#continue-where-you-were)).
+
+`nirulink trust --fleet` pairs all your own machines at once, on Tailscale's
+identity instead of a code per pair (see [Fleet pairing](#fleet-pairing)).
 
 ## Commands
 
 ```sh
 nirulink trust void3                # pair once, on both machines
+nirulink trust --fleet              # pair with all your own machines at once (asks once)
+nirulink trust --fleet --list       # what --fleet would pair, change nothing
+nirulink trust --fleet --yes        # the same without the question (scripts)
 nirulink trust --list
 nirulink trust --remove void3
 nirulink handoff                    # the paired machines and whether they are online
@@ -97,6 +106,67 @@ browser, documents, presentations, clipboard, other.
   [Files](#files)).
 - **Browser windows and tabs** of Helium with the NIRULINK extension (see
   [Browser](#browser)).
+
+## Fleet pairing
+
+`nirulink trust --fleet` pairs this machine with every other machine of
+yours in the tailnet that runs NIRULINK, both ways, with one confirmation:
+
+```
+$ nirulink trust --fleet
+Machines of owner@example.com in this tailnet (this machine: othala):
+  debian     nDDDD4CNTRL     offline
+  niruxwork  nAAAA1CNTRL     paired both ways
+  studio     nBBBB2CNTRL     will pair
+  void3      nCCCC3CNTRL     will pair (paired here already)
+  (2 tagged, shared or other users' node(s) left out: never paired)
+Pair this machine with 2 machine(s), both ways? Type yes: yes
+  studio: paired
+  void3: paired
+```
+
+- **Who takes part:** a node of the same Tailscale user as this machine
+  (`UserID` in the LocalAPI status, then `UserProfile.LoginName` from
+  `whois` on its address), with no tags, not shared in from another
+  tailnet, online, and with `nirulink serve` answering. Tagged nodes
+  (servers, kiosks), other users' nodes and shared nodes are never paired
+  and never listed by name.
+- **Mutual, each side on its own `whois`:** this machine checks the peer's
+  address (same login, untagged, the StableID the status named) before it
+  connects; the peer's `serve` checks this machine with its own `whois`
+  before it reads a byte, and trusts it only then; this machine trusts the
+  peer only after the peer said it did.
+- **Existing pairings stay.** Pairings made with `nirulink trust HOST` are
+  kept; nothing is ever removed. Fleet pairings carry the word `fleet` in
+  `~/.config/nirulink/trusted` and in `nirulink trust --list`; remove one
+  with `nirulink trust --remove HOST` like any other.
+- **Rows:** `paired both ways`; `will pair` (with `paired here already` or
+  `it trusts this machine already` when one side has it); `offline` (run it
+  again later, or on that machine); `no nirulink serve answers there`
+  (NIRULINK is not installed or no session runs there, or that machine has
+  nothing paired yet and so does not listen: run `nirulink trust --fleet`
+  on it, which pairs it with every machine that listens); `refused` (its
+  own check of this machine said no, `fleet = off` there, or it runs
+  NIRULINK older than 0.4).
+- `--list` changes nothing; `--yes` pairs without the question. It exits 0
+  when everything it tried was paired (or there was nothing to pair), 2
+  when some machine could not be paired, 1 when you answer no.
+- `fleet = off` in `~/.config/nirulink/config` keeps a machine out (see
+  [Continue where you were](#continue-where-you-were) for the file).
+
+Why this is safe enough for your own machines: the 6-digit code of
+`nirulink trust HOST` proves that each side sees the other's real node key,
+which guards even against a coordination server that lies about keys.
+Fleet pairing trusts Tailscale's coordination server for that instead, as
+the tailnet ACL and the `whois` check of every connection already do: a
+node is in your tailnet under your login only when it was logged in with
+your account. On top of plain `whois` it refuses tags and shared nodes (so
+a server or the kitchen kiosk is never paired, even when it was logged in
+as you), the peer must run NIRULINK and agree on its own check, and only
+nodes of the same login are asked at all. Someone who could log a device
+into your Tailscale account could pair it this way; where that is a risk
+you want the code to cover, use `nirulink trust HOST` and set
+`fleet = off`.
 
 ## The app contract
 
@@ -260,7 +330,14 @@ A handoff copies a session from one machine to another, so the bar is high.
   the node carries no tags, and its `Node.StableID` is in
   `~/.config/nirulink/trusted` (mode 0600). `Hostinfo.Hostname` is never
   used, since a node reports it about itself. The target runs the same check
-  on the source before it connects.
+  on the source before it connects. The one exception: a node of this
+  machine's own login with no tags that is not paired may send one frame of
+  at most 4 KiB, and only a fleet pairing request is answered (anything
+  else gets "not trusted"); with `fleet = off` nothing is read from it.
+- **Fleet pairing:** `nirulink trust --fleet` trusts a machine when both
+  sides' `whois` say it is the same login on an untagged, unshared node and
+  both agree (see [Fleet pairing](#fleet-pairing) for what that trusts and
+  what the code of `nirulink trust HOST` adds).
 - **Pairing:** `nirulink trust HOST` on each machine shows both StableIDs and
   a 6-digit code derived from both node keys. The codes match exactly when
   each side sees the other's real key; you confirm by typing `yes`.
@@ -295,6 +372,15 @@ A handoff copies a session from one machine to another, so the bar is high.
   random node id made on this machine) and this machine's host name. Also
   without a handoff, whenever the list changes. Never a page's title or
   content, nothing of other tabs, nothing of private or web-app windows.
+- **Continue:** to a paired machine that asks (it does when you come back
+  to it), and only with `continue = on`: the milliseconds since the last
+  input here, whether the screen is locked, and the item in front of each
+  kind: the active tab of the focused browser window (address and title;
+  `http`, `https` or `file` only, without user names or passwords), the
+  current track of NIRUAMP or NPLAY (title, artist, the second, playing,
+  and its source and stable id or its `~` path) and the document in front
+  (its `~` path). On Continue: the player's state and only the files of
+  the current track and of that document (while it is still open here).
 - **What is never sent:** window contents, terminal scrollback, a clipboard
   the filter holds back (only the kind of secret is named, in the log),
   environment variables, keys or passwords, no file the snapshot does not
@@ -315,6 +401,10 @@ A handoff copies a session from one machine to another, so the bar is high.
 | A node calls itself `void3` | Names are only for finding a peer; trust is the StableID pinned at pairing, confirmed by the code. |
 | A man in the middle during pairing | The 6-digit code covers both node keys; it differs unless each side sees the real key. |
 | A hostile paired peer | It can read this machine's window layout and, as a target, start programs installed on its own side. Unpair with `nirulink trust --remove`. |
+| A device logged in with your Tailscale account runs `trust --fleet` | It is paired, like any machine of yours: fleet pairing takes the coordination server's word that a node is yours. Tagged and shared nodes and other users are refused by both sides' `whois`. Pair with the code (`nirulink trust HOST`) and set `fleet = off` where that is not enough. |
+| An unpaired node of your own login sends junk | One frame of at most 4 KiB is read, and only a fleet request is answered; with `fleet = off` not even that. |
+| A paired peer asks what this machine shows | It learns the tab, track and document in front and the idle time, nothing else; `continue = off` answers nothing. Continue sends only the current track's and that document's files, through the files layer's checks. |
+| A paired peer sends a hostile presence | Titles are cut to 300 bytes; only `http`, `https` and `file` addresses without credentials and `~/` paths without `.`, `..` or empty parts are kept. Nothing is opened until you pick Continue, and then only through the browser, the player's restore and the document's app. |
 | A broken or hostile frame | Frames are capped (4 MiB for the first frame, a HELLO or a pinned-tab state, read only after the identity check; 16 MiB at most), timeouts bound every read, and at most two handoffs run at once. |
 | A paired peer sends a hostile pinned-tab state | Only `http`, `https` and `file` addresses without user names or passwords, at most 2 KiB each; at most 200 pinned pages and 1000 entries; stamps more than a day ahead are ignored, so a peer cannot pin a page "forever" or drag the clock into the future. The extension only opens such a page as a pinned tab in the background, or unpins and closes a pinned tab. |
 | Another local program talks to serve's local socket | `$XDG_RUNTIME_DIR/nirulink/serve.sock` (0700 folder, 0600 socket, the peer's uid checked). Programs of the same user can already change the browser profile. |
@@ -328,6 +418,67 @@ A handoff copies a session from one machine to another, so the bar is high.
 | A paired peer sends a hostile app state | The state goes only to the app it names, through a private file (0600, in a 0700 folder, read once, at most 120 s old, checked to be ours); each app validates its own state, and file paths in it resolve through `Restore::path` to `~` or the files layer's copy. |
 | Another local program plants a restore file or answers as an app | The restore folder and the app sockets are 0700/0600 in `$XDG_RUNTIME_DIR`; `take_restore` reads only a regular file of our uid in that folder. Programs of the same user are trusted as they are anyway. |
 | The test overrides | `NIRULINK_TEST_BIND` and `NIRULINK_TEST_PEER` take loopback addresses only, and a real tailscaled answers `whois` for loopback with "unknown", so they let nobody in. `NIRULINK_TEST_PATHS` (extra snapshot paths) works only with the loopback bind, and its paths pass the same checks. |
+
+## Continue where you were
+
+When you come back to a machine (the first keyboard or pointer input after
+30 s without any, or the unlock when the screen was locked), `serve` asks
+the paired machines that are online when they were last used and what they
+show. If one was used after this machine went idle, and within the last 30
+minutes, this machine shows **one** notification:
+
+```
+Continue from void3
+Plan board / Band - Song at 03:12 / report.pdf
+                                   [Continue]
+```
+
+- **The items:** the browser tab in front there (the active tab of the
+  focused Helium window, through the NIRULINK extension), what NIRUAMP (or
+  NPLAY) has on with the second it is at, and the document in front (the
+  note NIRUNOTE has open; the file NIRUEDITVIEW was opened with, while its
+  title still names it). Only what is new is offered: a tab open here
+  already (the same page, compared as pinned tabs are), the track the
+  player here has on, a document open here, or an item offered from that
+  machine before, is left out. With nothing left, no notification. Only
+  the most recently used machine is offered.
+- **It never acts by itself.** Nothing happens until you pick Continue.
+  Closing the notification, or letting it go, does nothing.
+- **Continue:** this machine fetches a fresh state from the other one (the
+  track at the second it is at by then) and the files of the track and the
+  document through the files layer of a handoff (only when missing or
+  different here, never overwriting; a different version lands in
+  `~/Downloads/handoff/HOST/`). The player here takes the track at that
+  second, or NIRUAMP starts with it; the browser here opens the tab (the
+  browser whose extension is connected, else `xdg-open`); the document
+  opens in its app here (`nirunote`, `nirueditview`, else `xdg-open`). On
+  the other machine the player pauses, as after a handoff; nothing is
+  closed there.
+- **A KVM switch** is the quick case of the same thing: the machine you
+  switch to gets input after a pause, the one you left was used a moment
+  ago. Nothing is specific to a KVM.
+- **Locked:** input while NIRULOCK holds the screen offers nothing; the
+  offer comes after the unlock.
+- **Cost:** an alarm on the X server's `IDLETIME` counter (the SYNC
+  extension). `serve` wakes up once when input stops for 30 s and once at
+  the next input, nothing in between, and only while a peer is paired and
+  continue is on. The look around runs on one short thread; the
+  notification goes to the session bus (`org.freedesktop.Notifications`:
+  NIRUNOTIFY or any other server). In the end-to-end test the notification
+  is up a few milliseconds after the input.
+
+In `~/.config/nirulink/config`:
+
+```
+continue = on           # default; off: this machine neither offers nor tells its peers anything
+continue_window = 30    # minutes (1 to 1440): how recently the other machine must have been used
+fleet = on              # default; off: no fleet pairing with this machine (see Fleet pairing)
+```
+
+The session log has a line per offer (`continue: offering from void3:
+...`), per return with nothing new (`back after 95 s; void3 was used 4 s
+ago, nothing new there`) and per Continue (`from void3: niruamp took the
+track; opened the tab; opened ~/Notes/plan.md in nirunote`).
 
 ## Browser
 
@@ -521,10 +672,12 @@ The release workflow packs it from the `NIRULINK_EXTENSION_KEY` secret.
 ```sh
 cargo build --release --workspace
 cargo build --release --workspace --target x86_64-unknown-linux-musl   # what a release ships
-cargo test --workspace      # protocol, contract, files, clipboard filter, whois table, pairing CLI, browser contract, pinned-tab merge
+cargo test --workspace      # protocol, contract, files, clipboard filter, whois table, pairing CLI, browser contract, pinned-tab merge, fleet and continue rules, D-Bus
 # The layout and files layers, and pinned tabs between two serves (in CI too):
-NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e --test files_e2e --test pins_e2e -- --ignored \
-    a_session_moves_between_two_displays files_follow_a_handoff pinned_tabs_follow_between_two_machines
+NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e --test files_e2e --test pins_e2e \
+    --test fleet_e2e --test continue_e2e -- --ignored \
+    a_session_moves_between_two_displays files_follow_a_handoff pinned_tabs_follow_between_two_machines \
+    the_fleet_pairs_both_ways_on_tailscale_identity the_target_offers_to_continue_and_continues_on_request
 # Local only: they need NIRUTERM 0.4, NPLAY 2.1, mpv, ffmpeg, xclip and Helium.
 NIRUWM_BIN=… NIRUTERM_BIN=… NPLAY_BIN=… cargo test --release --test e2e content_moves -- --ignored
 NIRUWM_BIN=… cargo test --release --test browser_e2e -- --ignored
@@ -557,6 +710,28 @@ builds, Helium 0.23.4.1): a pin reached the other serve's browser in about
 extension waits half a second to gather a burst of changes); a serve that
 starts catches up in about 100 ms; serve idles at 0 wakeups and 3.4 to
 3.5 MB RSS after the sync (glibc).
+
+`fleet_e2e` runs `nirulink trust --fleet` against a real serve on one
+private Xvfb (`NIRULINK_FLEET_DISPLAY`, default `:120`), with fake
+LocalAPIs that answer `whois` per address (`NIRULINK_TEST_PEERS` names a
+loopback address per StableID, loopback only): the list, no, yes (both
+files, 0600, the hand-made pairings kept), again (nothing to do), a peer
+whose own `whois` of the caller says another user or a tagged node, an
+address that answers as another node, `fleet = off`, and tagged, shared
+and other users' nodes that are never listed.
+
+`continue_e2e` runs two serves on two private Xvfb displays
+(`NIRULINK_CONTINUE_DISPLAYS`, default `:118 :119`) with a private
+`dbus-daemon` and a fake notification server on the target, fake NIRUAMP
+and NIRUNOTE contract apps and a fake browser host on the source, fake
+`xdg-open`, `nirunote` and `niruamp` programs on the target's PATH, input
+from `xdotool` and the idle threshold at 1.5 s (`NIRULINK_TEST_IDLE_MS`,
+loopback bind only): one notification with all three items, nothing done
+before Continue; Continue (the tab, the track at the second it is at then,
+both files fetched, the note opened, the source's player paused); nothing
+new, no notification; a new tab alone; a dismissed offer; no offer while
+locked and one after the unlock; NIRUAMP started with the state when no
+player runs; `continue = off` on either side; serve at 0 wakeups when idle.
 
 The serve budget (under 3 MB RSS) holds for the static binary; the tests
 check it there (`--target x86_64-unknown-linux-musl`) and hold a glibc build
