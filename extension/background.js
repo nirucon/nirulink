@@ -9,6 +9,15 @@
 // The host asks:  {id, op: "dump"}            -> {id, ok, windows: [...]}
 //                 {id, op: "restore", windows, adopt_first}
 //                                                -> {id, ok, opened, tabs}
+//                 {id, op: "pins_apply", apply}  -> {id, ok, opened, closed}
+//                 {id, op: "pins_report"}        -> {id, ok}
+// and it tells:   {op: "pins", report}  whenever a pinned tab changes
+//
+// Pinned tabs: the host passes each report on to nirulink serve, which
+// keeps the pinned tabs of all paired machines the same and answers with
+// pins_apply: which tab is which page, what to open (pinned, in the
+// background, in the first normal window) and what to close. Only normal
+// windows count: never private windows, never web-app (--app) windows.
 "use strict";
 
 const HOST = "net.nirucon.nirulink";
@@ -37,6 +46,8 @@ function connect() {
     if (failures <= 5) setTimeout(connect, 1000 * failures);
   });
   p.postMessage({ op: "hello", version: chrome.runtime.getManifest().version });
+  if (pins.initial) pins.settle = Date.now() + 3000;
+  schedule(500);
 }
 
 async function handle(p, msg) {
@@ -44,6 +55,10 @@ async function handle(p, msg) {
   try {
     if (msg.op === "dump") {
       reply.windows = await dump();
+    } else if (msg.op === "pins_apply") {
+      Object.assign(reply, await applyPins((msg && msg.apply) || {}));
+    } else if (msg.op === "pins_report") {
+      schedule(0);
     } else if (msg.op === "restore") {
       Object.assign(
         reply,
@@ -223,6 +238,215 @@ async function restore(windows, adoptFirst) {
   }
   return { opened, tabs: count };
 }
+
+// ------------------------------------------------------------ pinned tabs
+//
+// Helium shows every pinned tab in every window, as a tab of its own in
+// each: pinning one tab pins a copy in every window, unpinning one unpins
+// them all (they stay open as normal tabs), a pinned tab that is closed
+// comes straight back, and closing a window unpins its copies before it
+// closes them. So: an unpin counts only if the tab is still open after it
+// (a window closing is no unpin), only a tab the user pinned can pin a page
+// again, and a page unpinned elsewhere is unpinned here before its tabs
+// are closed. In other Chromium browsers the same rules hold as well.
+
+const pins = {
+  keys: new Map(), // tab id -> the page (key) nirulink serve says it is
+  known: new Map(), // tab id -> address, of the pinned tabs last reported
+  fresh: new Set(), // tab ids the user pinned, until serve has keyed them
+  unpinning: new Map(), // tab id -> {key, url}: unpinned, to be checked
+  closing: new Set(), // tab ids being unpinned and closed on serve's word
+  removed: [], // {key, url, seq}: unpinned or closed here, not yet answered
+  seq: 0,
+  applied: 0,
+  initial: true,
+  timer: null,
+  due: 0,
+  settle: 0,
+};
+
+// Report after `delay` ms; an earlier report already due stays (a burst of
+// changes is one report). The first report after the extension started
+// waits until the browser has brought its last session back.
+function schedule(delay) {
+  const due = Math.max(Date.now() + delay, pins.settle);
+  if (pins.timer && pins.due <= due) return;
+  if (pins.timer) clearTimeout(pins.timer);
+  pins.due = due;
+  pins.timer = setTimeout(() => {
+    pins.timer = null;
+    report();
+  }, due - Date.now());
+}
+
+function address(t) {
+  return t.pendingUrl || t.url || "";
+}
+
+// The normal windows: no private, web-app or popup windows.
+async function normalWindows() {
+  const wins = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
+  return wins.filter((w) => !w.incognito && w.type === "normal");
+}
+
+function removedHere(key, url) {
+  pins.removed.push({ key: key || "", url: url || "", seq: 0 });
+  if (pins.removed.length > 200) pins.removed.shift();
+}
+
+async function report() {
+  if (!port) return;
+  // Unpins that hold: the tab is still open and no longer pinned.
+  for (const [id, r] of pins.unpinning) {
+    let t = null;
+    try {
+      t = await chrome.tabs.get(id);
+    } catch (e) {}
+    if (t && !t.pinned) removedHere(r.key, r.url);
+  }
+  pins.unpinning.clear();
+  let wins;
+  try {
+    wins = await normalWindows();
+  } catch (e) {
+    return;
+  }
+  const tabs = wins.flatMap((w) => (w.tabs || []).filter((t) => t.pinned));
+  pins.known = new Map(tabs.map((t) => [t.id, address(t)]));
+  pins.seq += 1;
+  for (const r of pins.removed) if (!r.seq) r.seq = pins.seq;
+  const msg = {
+    op: "pins",
+    report: {
+      seq: pins.seq,
+      initial: pins.initial,
+      has_window: wins.length > 0,
+      tabs: tabs.map((t) => ({
+        tab: t.id,
+        url: address(t),
+        key: pins.keys.get(t.id) || "",
+        fresh: pins.fresh.has(t.id),
+      })),
+      removed: pins.removed.map((r) => ({ key: r.key, url: r.url })),
+    },
+  };
+  try {
+    port.postMessage(msg);
+  } catch (e) {}
+}
+
+function forget(id) {
+  pins.keys.delete(id);
+  pins.fresh.delete(id);
+  pins.known.delete(id);
+}
+
+async function applyPins(a) {
+  const seq = typeof a.seq === "number" ? a.seq : 0;
+  if (seq < pins.applied) return { opened: 0, closed: 0 };
+  pins.applied = seq;
+  pins.initial = false;
+  pins.removed = pins.removed.filter((r) => !r.seq || r.seq > seq);
+  for (const pair of Array.isArray(a.keys) ? a.keys : []) {
+    if (Array.isArray(pair) && pins.known.has(pair[0])) {
+      pins.keys.set(pair[0], String(pair[1]));
+      pins.fresh.delete(pair[0]);
+    }
+  }
+  // Unpinned elsewhere: only tabs that are still pinned (they may have
+  // changed meanwhile). All are unpinned first, then closed.
+  const close = [];
+  for (const id of Array.isArray(a.close) ? a.close : []) {
+    try {
+      const t = await chrome.tabs.get(id);
+      if (t.pinned && !t.incognito) close.push(id);
+    } catch (e) {}
+  }
+  for (const id of close) pins.closing.add(id);
+  for (const id of close) {
+    try {
+      await chrome.tabs.update(id, { pinned: false });
+    } catch (e) {}
+  }
+  let closed = 0;
+  for (const id of close) {
+    try {
+      await chrome.tabs.remove(id);
+      closed += 1;
+    } catch (e) {
+      pins.closing.delete(id);
+    }
+    forget(id);
+  }
+  let opened = 0;
+  const open = Array.isArray(a.open) ? a.open : [];
+  if (open.length) {
+    const wins = await normalWindows();
+    // Never a second tab for a page that is here already.
+    const have = new Set();
+    for (const w of wins) {
+      for (const t of w.tabs || []) if (t.pinned && pins.keys.has(t.id)) have.add(pins.keys.get(t.id));
+    }
+    const win = wins[0];
+    for (const o of win ? open : []) {
+      if (!o || typeof o.url !== "string" || typeof o.key !== "string" || have.has(o.key)) continue;
+      try {
+        const t = await chrome.tabs.create({
+          windowId: win.id,
+          url: o.url,
+          pinned: true,
+          active: false,
+        });
+        pins.keys.set(t.id, o.key);
+        pins.known.set(t.id, o.url);
+        have.add(o.key);
+        opened += 1;
+      } catch (e) {}
+    }
+  }
+  return { opened, closed };
+}
+
+chrome.tabs.onCreated.addListener((t) => {
+  if (t.pinned) schedule(500);
+});
+chrome.tabs.onUpdated.addListener((id, info, t) => {
+  if (info.pinned === false) {
+    if (pins.closing.has(id)) return;
+    if (pins.known.has(id) || pins.keys.has(id)) {
+      pins.unpinning.set(id, { key: pins.keys.get(id) || "", url: pins.known.get(id) || address(t) });
+      forget(id);
+      schedule(500);
+    }
+  } else if (info.pinned === true) {
+    pins.fresh.add(id);
+    schedule(500);
+  } else if (info.url && t.pinned) {
+    // Where a pinned tab is now: so it is recognised after a restart.
+    schedule(5000);
+  }
+});
+chrome.tabs.onRemoved.addListener((id, info) => {
+  if (pins.closing.delete(id)) return;
+  if (!pins.known.has(id)) return;
+  // A window closing (or the browser quitting) unpins nothing.
+  if (!(info && info.isWindowClosing)) removedHere(pins.keys.get(id), pins.known.get(id));
+  forget(id);
+  schedule(500);
+});
+chrome.tabs.onReplaced.addListener((added, removed) => {
+  for (const m of [pins.keys, pins.known]) {
+    if (m.has(removed)) {
+      m.set(added, m.get(removed));
+      m.delete(removed);
+    }
+  }
+  if (pins.fresh.delete(removed)) pins.fresh.add(added);
+  schedule(500);
+});
+chrome.tabs.onAttached.addListener(() => schedule(500));
+chrome.windows.onCreated.addListener(() => schedule(1000));
+chrome.windows.onRemoved.addListener(() => schedule(1000));
 
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);

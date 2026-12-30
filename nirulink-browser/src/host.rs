@@ -6,10 +6,16 @@
 //! never wakes up. A request from `nirulink` (dump or restore) is passed to
 //! the extension with an id; the extension's answer goes back to the client
 //! that asked, cleaned by [`browser::sanitize`] on the way.
+//!
+//! Pinned tabs: the extension's reports (a notice, no id) are passed on to
+//! `nirulink serve`'s local socket, without waiting for an answer; `serve`
+//! answers with a `pins.apply` request on this host's socket, like any
+//! other client.
 
 use nirulink_proto::browser::{
     self, BrowserApp, BrowserWindow, Request, RestoreReply, WindowEntry, EXTENSION_ID,
 };
+use nirulink_proto::pins::{self, Apply, Local, PinsReply, Report};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -79,7 +85,10 @@ pub struct FromExtension {
     pub windows: Vec<BrowserWindow>,
     pub opened: u32,
     pub tabs: u32,
+    pub closed: u32,
     pub version: String,
+    /// With `op: "pins"`: the pinned tabs.
+    pub report: Option<Report>,
 }
 
 /// What the host asks the extension.
@@ -91,6 +100,20 @@ pub struct ToExtension<'a> {
     pub windows: Option<&'a [BrowserWindow]>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub adopt_first: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply: Option<&'a Apply>,
+}
+
+/// Pass a report on to `serve` (which answers through this host's socket
+/// later). Nothing happens when `serve` does not run.
+pub fn forward_report(pid: u32, report: Report) {
+    let Ok(mut s) = UnixStream::connect(pins::serve_socket()) else {
+        return;
+    };
+    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+    if let Err(e) = nirulink_proto::write_frame(&mut s, &Local::Report { pid, report }) {
+        log(&format!("pinned tabs to nirulink serve: {e}"));
+    }
 }
 
 /// The dump answer built from the extension's windows.
@@ -260,6 +283,7 @@ impl Drop for Signals {
 enum Waiting {
     Dump,
     Restore,
+    Pins,
 }
 
 /// Run as the browser's host. `origin` is the first argument the browser
@@ -349,7 +373,13 @@ pub fn run(origin: &str) -> i32 {
                 continue;
             };
             if msg.id == 0 {
-                continue; // hello and other notices
+                // Hello and other notices; a pinned-tab report goes on.
+                if msg.op == "pins" {
+                    if let Some(r) = msg.report {
+                        forward_report(browser_pid, r);
+                    }
+                }
+                continue;
             }
             let Some(i) = waiting.iter().position(|w| w.0 == msg.id) else {
                 continue;
@@ -366,6 +396,15 @@ pub fn run(origin: &str) -> i32 {
                         ok: msg.ok,
                         opened: msg.opened,
                         tabs: msg.tabs,
+                        error: msg.error,
+                    },
+                ),
+                Waiting::Pins => nirulink_proto::write_frame(
+                    &mut client,
+                    &PinsReply {
+                        ok: msg.ok,
+                        opened: msg.opened,
+                        closed: msg.closed,
                         error: msg.error,
                     },
                 ),
@@ -399,6 +438,7 @@ pub fn run(origin: &str) -> i32 {
                             op: "dump",
                             windows: None,
                             adopt_first: false,
+                            apply: None,
                         },
                     ),
                 ),
@@ -414,10 +454,37 @@ pub fn run(origin: &str) -> i32 {
                                 op: "restore",
                                 windows: Some(&state.windows),
                                 adopt_first: state.adopt_first,
+                                apply: None,
                             },
                         ),
                     )
                 }
+                Request::PinsApply { apply } => (
+                    Waiting::Pins,
+                    write_native(
+                        &mut stdout,
+                        &ToExtension {
+                            id,
+                            op: "pins_apply",
+                            windows: None,
+                            adopt_first: false,
+                            apply: Some(&apply),
+                        },
+                    ),
+                ),
+                Request::PinsRefresh => (
+                    Waiting::Pins,
+                    write_native(
+                        &mut stdout,
+                        &ToExtension {
+                            id,
+                            op: "pins_report",
+                            windows: None,
+                            adopt_first: false,
+                            apply: None,
+                        },
+                    ),
+                ),
                 Request::Unknown => {
                     let _ = nirulink_proto::write_frame(
                         &mut client,
@@ -518,6 +585,46 @@ mod tests {
             },
         );
         assert!(failed.error.is_some());
+    }
+
+    #[test]
+    fn pinned_tab_messages_pass_through() {
+        let msg: FromExtension = serde_json::from_str(
+            r#"{"op":"pins","report":{"seq":4,"initial":true,"has_window":true,
+                "tabs":[{"tab":12,"url":"https://a.example/","key":"","fresh":true,"x":1}],
+                "removed":[{"key":"https://b.example/","url":"https://b.example/"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(msg.id, 0);
+        let r = msg.report.unwrap();
+        assert!(r.initial && r.has_window);
+        assert_eq!((r.seq, r.tabs[0].tab, r.removed.len()), (4, 12, 1));
+        let apply = Apply {
+            seq: 4,
+            keys: vec![(12, "https://a.example/".into())],
+            open: vec![nirulink_proto::pins::Open {
+                key: "https://c.example/".into(),
+                url: "https://c.example/#x".into(),
+            }],
+            close: vec![13],
+        };
+        let text = serde_json::to_string(&ToExtension {
+            id: 9,
+            op: "pins_apply",
+            windows: None,
+            adopt_first: false,
+            apply: Some(&apply),
+        })
+        .unwrap();
+        assert_eq!(
+            text,
+            r#"{"id":9,"op":"pins_apply","apply":{"seq":4,"keys":[[12,"https://a.example/"]],"open":[{"key":"https://c.example/","url":"https://c.example/#x"}],"close":[13]}}"#
+        );
+        let answer: FromExtension =
+            serde_json::from_str(r#"{"id":9,"ok":true,"opened":1,"closed":1}"#).unwrap();
+        assert_eq!((answer.opened, answer.closed), (1, 1));
+        // Without serve nothing happens (and nothing blocks).
+        forward_report(1, Report::default());
     }
 
     #[test]
