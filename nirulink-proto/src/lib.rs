@@ -15,6 +15,10 @@
 //! [`FilesDone`] ends the answer. A peer without files never sends or asks
 //! for any of this, so phase-1 peers keep working.
 //!
+//! Pinned tabs (optional, [`pins::VERSION`]): a connection may begin with
+//! [`Message::Pins`] instead of a HELLO; the other side merges it and
+//! answers with its own. An older peer answers "expected hello".
+//!
 //! The crate has no I/O policy of its own for the machine-to-machine side
 //! (no sockets, no threads). The app contract, which apps implement without
 //! the daemon, is in [`contract`]: one self-contained file apps may copy.
@@ -22,6 +26,7 @@
 //! client for the browser host's socket.
 
 pub mod browser;
+pub mod pins;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -64,6 +69,9 @@ pub enum Message {
     FileEnd(FileEnd),
     /// Source to target: every file of the [`Get`] has been answered.
     FilesDone(FilesDone),
+    /// Either way: the whole pinned-tab state. The side that connects sends
+    /// it instead of a HELLO; the other answers with its own (see [`pins`]).
+    Pins(pins::Pins),
     /// A message this version does not know.
     #[serde(other)]
     Unknown,
@@ -607,6 +615,21 @@ mod tests {
                 target: "othala".into(),
                 ..Default::default()
             }),
+            Message::Pins(pins::Pins {
+                v: pins::VERSION,
+                host: "void3".into(),
+                entries: vec![pins::PinEntry {
+                    url: "https://mail.example/#inbox".into(),
+                    live: true,
+                    at: pins::Hlc {
+                        t: 1_700_000_000_000,
+                        n: 2,
+                        node: "a1".into(),
+                    },
+                    added: pins::Hlc::default(),
+                    host: "void3".into(),
+                }],
+            }),
             Message::Snapshot(Snapshot {
                 v: VERSION,
                 source: SourceInfo {
@@ -712,6 +735,15 @@ mod tests {
         let m: Message =
             read_frame(&mut &frame(r#"{"op":"teleport","v":2}"#)[..], MAX_FRAME).unwrap();
         assert_eq!(m, Message::Unknown);
+        let m: Message = read_frame(
+            &mut &frame(r#"{"op":"pins","v":9,"entries":[{"url":"https://a/","live":true,"at":{"t":5,"n":0,"node":"x"},"future":1}]}"#)[..],
+            MAX_FRAME,
+        )
+        .unwrap();
+        match m {
+            Message::Pins(p) => assert!(p.entries[0].live && p.entries[0].at.t == 5),
+            other => panic!("{other:?}"),
+        }
         // A NIRUWM dump with fields this version does not know.
         let layout: Layout = serde_json::from_str(
             r#"{"v":1,"windows":[{"wid":5,"class":"A","geometry":{"x":1,"y":2,"w":3,"h":4},"new":true}],"extra":[]}"#,

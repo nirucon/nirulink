@@ -73,6 +73,19 @@ pub enum Request {
         #[serde(default)]
         state: BrowserState,
     },
+    /// `serve` to host: the answer to a pinned-tab report, for the
+    /// extension to carry out (see [`crate::pins`]). Answered with
+    /// [`crate::pins::PinsReply`].
+    #[serde(rename = "pins.apply")]
+    PinsApply {
+        #[serde(default)]
+        apply: crate::pins::Apply,
+    },
+    /// `serve` to host: ask the extension for a fresh pinned-tab report
+    /// (it goes to `serve`'s socket). Answered with
+    /// [`crate::pins::PinsReply`].
+    #[serde(rename = "pins.refresh")]
+    PinsRefresh,
     #[serde(other)]
     Unknown,
 }
