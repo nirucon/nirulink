@@ -14,7 +14,16 @@
 //! hosts and a second timer, which runs every five minutes while a peer is
 //! paired and the sync is on (on the boot clock, so it fires at once after
 //! the machine wakes).
+//!
+//! Continue (`cont`) adds an alarm on the X server's idle counter while a
+//! peer is paired and `continue` is on: it fires when input stops for 30 s
+//! and at the next input, and nothing in between (see `activity`).
+//!
+//! A peer of this machine's own Tailscale user on an untagged node that is
+//! not paired may send one small frame, which must be a fleet pairing
+//! request (`fleet`); with `fleet = off` nothing is read from it.
 
+use crate::activity::Activity;
 use crate::files;
 use crate::index::Index;
 use crate::pinsync::{self, Sync};
@@ -23,6 +32,7 @@ use crate::wm::Wm;
 use crate::Result;
 use crate::{apps, clipboard, localapi};
 use nirulink_proto::pins as pp;
+use nirulink_proto::presence as pr;
 use nirulink_proto::{self as proto, contract, Message, Snapshot, SourceInfo};
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -229,8 +239,13 @@ pub fn run(args: &[String]) -> Result<i32> {
         libc::mallopt(libc::M_ARENA_MAX, 1);
     }
     // The session's X connection: when it closes, the session is over.
-    let (x, _) = x11rb::connect(None).map_err(|e| format!("no X display ({e})"))?;
+    let (x, screen) = x11rb::connect(None).map_err(|e| format!("no X display ({e})"))?;
     let x_fd = x.stream().as_raw_fd();
+    let root = x.setup().roots[screen].root;
+    // Continue: the user coming back, and what to offer then.
+    let cont = crate::cont::Continue::new();
+    let mut activity: Option<Activity> = None;
+    let mut activity_failed = false;
     // Pairing changes arrive as SIGHUP from `nirulink trust`, and through
     // inotify for hand edits. A user whose inotify instances are used up
     // (128 by default, and desktops use many) still gets a working serve:
@@ -301,6 +316,20 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
         }
         due = false;
+        let cont_on = wanted && crate::cont::Config::load().on;
+        if cont_on && activity.is_none() && !activity_failed {
+            match Activity::new(&x, root) {
+                Ok(a) => activity = Some(a),
+                Err(e) => {
+                    activity_failed = true;
+                    log(&format!("continue: cannot watch for the user ({e})"));
+                }
+            }
+        } else if !cont_on {
+            if let Some(a) = activity.take() {
+                a.stop(&x);
+            }
+        }
         let pins_on = wanted && Sync::enabled();
         if pins_on != pins_armed {
             pins_timer.arm(if pins_on { pinsync::TICK } else { 0 });
@@ -345,7 +374,11 @@ pub fn run(args: &[String]) -> Result<i32> {
             // readable almost always means the server went away.
             loop {
                 match x.poll_for_event() {
-                    Ok(Some(_)) => continue,
+                    Ok(Some(ev)) => {
+                        if let Some(away) = activity.as_mut().and_then(|a| a.handle(&x, &ev)) {
+                            cont.back(away);
+                        }
+                    }
                     Ok(None) => break,
                     Err(_) => {
                         log("the X session ended");
@@ -481,6 +514,27 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr, pins: &Arc<Sync>) -> Resul
     let accepted = trust::decide(who.as_ref(), own.as_deref(), &Trusted::load());
     let peer_id = match accepted {
         Ok(p) => p,
+        // This user's own untagged node, not paired: it may ask for fleet
+        // pairing, in one small frame, and nothing else.
+        Err(trust::Reject::NotTrusted(_)) if crate::fleet::enabled() => {
+            let node = who.as_ref().and_then(|w| w.node.clone());
+            match (
+                node,
+                proto::read_frame::<_, Message>(&mut stream, pr::MAX_REQUEST),
+            ) {
+                (Some(node), Ok(Message::Fleet(f))) => {
+                    crate::fleet::answer(&mut stream, &node, &f, false);
+                }
+                _ => {
+                    log(&format!("refused {peer}: not paired"));
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &Message::error("not-trusted", "this machine does not trust you"),
+                    );
+                }
+            }
+            return Ok(());
+        }
         Err(reason) => {
             log(&format!("refused {peer}: {reason}"));
             let _ = proto::write_frame(
@@ -502,6 +556,45 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr, pins: &Arc<Sync>) -> Resul
         Message::Pins(theirs) => {
             pins.answer(&mut stream, &peer_id, theirs);
             return Ok(());
+        }
+        Message::Fleet(f) => {
+            if let Some(node) = who.as_ref().and_then(|w| w.node.as_ref()) {
+                crate::fleet::answer(&mut stream, node, &f, true);
+            }
+            return Ok(());
+        }
+        Message::Ask(a) => {
+            crate::cont::answer_ask(&mut stream, &a);
+            return Ok(());
+        }
+        Message::Take(t) => {
+            let (snapshot, found) = match crate::cont::answer_take(&t) {
+                Ok(x) => x,
+                Err(e) => {
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &Message::error("continue-off", e.to_string()),
+                    );
+                    return Ok(());
+                }
+            };
+            let offered = snapshot.paths.clone();
+            let n = snapshot.apps.len();
+            proto::write_frame(&mut stream, &Message::Snapshot(snapshot))?;
+            log(&format!(
+                "continue: sent {n} app state(s) and {} file name(s) to {who_name}",
+                offered.len()
+            ));
+            return finish(
+                stream,
+                "continue",
+                &who_name,
+                &peer_id,
+                &found,
+                &offered,
+                &files::home(),
+                true,
+            );
         }
         other => {
             let _ = proto::write_frame(
@@ -621,15 +714,39 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr, pins: &Arc<Sync>) -> Resul
         hello.v.min(proto::VERSION)
     ));
 
+    finish(
+        stream,
+        "handoff",
+        &who_name,
+        &peer_id,
+        &found,
+        &offered,
+        &home,
+        serve_files,
+    )
+}
+
+/// After the snapshot: at most one GET (files), then DONE, and the apps
+/// whose state the target took hear it.
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    mut stream: TcpStream,
+    what: &str,
+    who_name: &str,
+    peer_id: &trust::Peer,
+    found: &[apps::Found],
+    offered: &[proto::PathEntry],
+    home: &std::path::Path,
+    serve_files: bool,
+) -> Result<()> {
     stream.set_read_timeout(Some(DONE_TIMEOUT))?;
-    // At most one GET (files), then DONE.
     let mut get_served = false;
     loop {
         match proto::read_frame::<_, Message>(&mut stream, MAX_GET) {
             Ok(Message::Get(get)) if serve_files && !get_served => {
                 get_served = true;
                 let t = std::time::Instant::now();
-                match files::serve_get(&stream, &get, &offered, &home) {
+                match files::serve_get(&stream, &get, offered, home) {
                     Ok(st) => log(&format!(
                         "sent {} file(s) to {who_name} ({} bytes, {} on the wire, {} refused) in {} ms",
                         st.sent,
@@ -648,14 +765,14 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr, pins: &Arc<Sync>) -> Resul
                 // Source side-effects: the apps whose state the target took
                 // hear it; media pauses unless the user said --keep. Nothing
                 // is ever closed here.
-                let told = apps::done(&found, &done.restored_apps, &peer_id.name, !done.keep);
+                let told = apps::done(found, &done.restored_apps, &peer_id.name, !done.keep);
                 let fetched = done
                     .files
                     .iter()
                     .filter(|f| f.status == "fetched" || f.status == "conflict")
                     .count();
                 log(&format!(
-                    "handoff to {who_name} done: {} restored, {} skipped{}{}",
+                    "{what} to {who_name} done: {} restored, {} skipped{}{}",
                     done.restored.len(),
                     done.skipped.len(),
                     if done.files.is_empty() {

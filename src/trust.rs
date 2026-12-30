@@ -10,6 +10,11 @@
 //! 6-digit code derived from the two node keys; the code is the same on
 //! both machines exactly when each sees the other's real key, so comparing
 //! the codes confirms that nothing stands in between.
+//!
+//! `nirulink trust --fleet` (see `fleet`) pairs all of the owner's machines
+//! at once on Tailscale's word alone: same user, untagged node, running
+//! NIRULINK, confirmed by each side's own `whois`. Its entries carry the
+//! word `fleet` in the file.
 
 use crate::localapi::{self, PeerStatus, WhoIs};
 use crate::Result;
@@ -25,6 +30,8 @@ pub struct Entry {
     pub name: String,
     /// Allow a handoff while this machine is locked (later versions).
     pub allow_locked: bool,
+    /// Paired by `nirulink trust --fleet` (for people reading the file).
+    pub fleet: bool,
 }
 
 /// The `trusted` file.
@@ -70,6 +77,8 @@ impl Trusted {
                         entry.name = name.to_string();
                     } else if f == "allow-locked" {
                         entry.allow_locked = true;
+                    } else if f == "fleet" {
+                        entry.fleet = true;
                     }
                 }
                 Some(entry)
@@ -81,8 +90,8 @@ impl Trusted {
     pub fn render(&self) -> String {
         let mut out = String::from(
             "# NIRULINK trusted peers: Tailscale StableID, name when paired.\n\
-             # Written by `nirulink trust HOST`; a peer must also be the same\n\
-             # Tailscale user and untagged.\n",
+             # Written by `nirulink trust HOST` (or `--fleet`: marked fleet); a\n\
+             # peer must also be the same Tailscale user and untagged.\n",
         );
         for e in &self.entries {
             out.push_str(&e.stable_id);
@@ -91,6 +100,9 @@ impl Trusted {
             }
             if e.allow_locked {
                 out.push_str(" allow-locked");
+            }
+            if e.fleet {
+                out.push_str(" fleet");
             }
             out.push('\n');
         }
@@ -125,6 +137,36 @@ impl Trusted {
         Ok(())
     }
 
+    /// Change the file under a lock, so `serve` (answering a fleet request)
+    /// and `nirulink trust` never lose each other's change. Returns what
+    /// `f` returned; the file is written only when the list changed.
+    pub fn update<T>(f: impl FnOnce(&mut Trusted) -> T) -> Result<T> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
+        let dir = config_dir();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(".trusted.lock"))?;
+        // SAFETY: flock on a descriptor we own; released when it closes.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut t = Self::load();
+        let before = t.clone();
+        let out = f(&mut t);
+        if t != before {
+            t.save()?;
+        }
+        Ok(out)
+    }
+
     pub fn get(&self, stable_id: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.stable_id == stable_id)
     }
@@ -135,7 +177,7 @@ impl Trusted {
 }
 
 /// A Tailscale StableNodeID: letters and digits (`nXXXXXXCNTRL`).
-fn valid_stable_id(id: &str) -> bool {
+pub(crate) fn valid_stable_id(id: &str) -> bool {
     (4..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -257,11 +299,17 @@ pub fn pair_code(key_a: &str, key_b: &str) -> String {
     format!("{n:06}")
 }
 
-/// `nirulink trust HOST | --list | --remove HOST|STABLEID`.
+const USAGE: &str =
+    "usage: nirulink trust HOST | --list | --remove HOST|STABLEID | --fleet [--list] [--yes]";
+
+/// `nirulink trust HOST | --list | --remove HOST|STABLEID | --fleet`.
 pub fn command(args: &[String]) -> Result<i32> {
+    if args.iter().any(|a| a == "--fleet") {
+        return crate::fleet::command(args);
+    }
     match args.first().map(String::as_str) {
         None | Some("--help") | Some("-h") => {
-            println!("usage: nirulink trust HOST | --list | --remove HOST|STABLEID");
+            println!("{USAGE}");
             Ok(if args.is_empty() { 1 } else { 0 })
         }
         Some("--list") => {
@@ -271,10 +319,11 @@ pub fn command(args: &[String]) -> Result<i32> {
             }
             for e in &trusted.entries {
                 println!(
-                    "{}  {}{}",
+                    "{}  {}{}{}",
                     e.stable_id,
                     if e.name.is_empty() { "-" } else { &e.name },
-                    if e.allow_locked { "  allow-locked" } else { "" }
+                    if e.allow_locked { "  allow-locked" } else { "" },
+                    if e.fleet { "  fleet" } else { "" }
                 );
             }
             Ok(0)
@@ -283,21 +332,22 @@ pub fn command(args: &[String]) -> Result<i32> {
             let what = args
                 .get(1)
                 .ok_or("usage: nirulink trust --remove HOST|STABLEID")?;
-            let mut trusted = Trusted::load();
-            let before = trusted.entries.len();
-            trusted
-                .entries
-                .retain(|e| &e.stable_id != what && !e.name.eq_ignore_ascii_case(what));
-            if trusted.entries.len() == before {
+            let removed = Trusted::update(|trusted| {
+                let before = trusted.entries.len();
+                trusted
+                    .entries
+                    .retain(|e| &e.stable_id != what && !e.name.eq_ignore_ascii_case(what));
+                trusted.entries.len() != before
+            })?;
+            if !removed {
                 return Err(format!("{what} is not trusted").into());
             }
-            trusted.save()?;
             notify_serve();
             println!("{what} is no longer trusted.");
             Ok(0)
         }
         Some(host) if !host.starts_with('-') && args.len() == 1 => pair(host),
-        Some(_) => Err("usage: nirulink trust HOST | --list | --remove HOST|STABLEID".into()),
+        Some(_) => Err(USAGE.into()),
     }
 }
 
@@ -364,14 +414,15 @@ fn pair(host: &str) -> Result<i32> {
         println!("Not trusted.");
         return Ok(1);
     }
-    let mut trusted = Trusted::load();
-    trusted.entries.retain(|e| e.stable_id != node.stable_id);
-    trusted.entries.push(Entry {
-        stable_id: node.stable_id.clone(),
-        name: name.clone(),
-        allow_locked: false,
-    });
-    trusted.save()?;
+    Trusted::update(|trusted| {
+        trusted.entries.retain(|e| e.stable_id != node.stable_id);
+        trusted.entries.push(Entry {
+            stable_id: node.stable_id.clone(),
+            name: name.clone(),
+            allow_locked: false,
+            fleet: false,
+        });
+    })?;
     notify_serve();
     println!("{name} is trusted ({}).", trusted_path().display());
     Ok(0)
@@ -494,12 +545,14 @@ mod tests {
     #[test]
     fn the_trusted_file_round_trips_and_skips_junk() {
         let t = Trusted::parse(
-            "# comment\n\nnABC123 name=void3 allow-locked\n  nDEF456   # trailing\nnot-an-id!\nx\n",
+            "# comment\n\nnABC123 name=void3 allow-locked\n  nDEF456   # trailing\nnot-an-id!\nx\nnGHI789 name=studio fleet future-flag\n",
         );
-        assert_eq!(t.entries.len(), 2);
+        assert_eq!(t.entries.len(), 3);
         assert_eq!(t.entries[0].name, "void3");
         assert!(t.entries[0].allow_locked);
+        assert!(!t.entries[0].fleet);
         assert_eq!(t.entries[1].stable_id, "nDEF456");
+        assert!(t.entries[2].fleet && !t.entries[2].allow_locked);
         assert_eq!(Trusted::parse(&t.render()), t);
     }
 

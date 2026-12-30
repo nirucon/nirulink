@@ -133,6 +133,9 @@ pub struct PeerStatus {
     pub tags: Option<Vec<String>>,
     #[serde(rename = "Online")]
     pub online: bool,
+    /// A node another user shared into this tailnet.
+    #[serde(rename = "ShareeNode")]
+    pub sharee_node: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

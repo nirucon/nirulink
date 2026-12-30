@@ -65,12 +65,50 @@ pub fn tailscale_addrs(node: &PeerStatus, port: u16) -> Result<Vec<SocketAddr>> 
     Ok(addrs)
 }
 
+/// A test override per peer: `NIRULINK_TEST_PEERS` holds
+/// `STABLEID=127.0.0.1:PORT` words; loopback addresses only, like
+/// `NIRULINK_TEST_PEER`.
+fn per_peer_override(id: &str) -> Result<Option<SocketAddr>> {
+    let Some(value) = std::env::var_os("NIRULINK_TEST_PEERS") else {
+        return Ok(None);
+    };
+    let value = value.to_string_lossy();
+    for word in value.split_whitespace() {
+        let Some((peer, addr)) = word.split_once('=') else {
+            continue;
+        };
+        if peer != id {
+            continue;
+        }
+        let addr: SocketAddr = addr
+            .parse()
+            .map_err(|_| format!("NIRULINK_TEST_PEERS: {addr} is not an address:port"))?;
+        if !addr.ip().is_loopback() {
+            return Err(
+                "NIRULINK_TEST_PEERS is for tests and takes loopback addresses only".into(),
+            );
+        }
+        return Ok(Some(addr));
+    }
+    Ok(None)
+}
+
 /// Where `handoff` connects for `peer`.
 pub fn peer_addrs(peer: &PeerStatus, port: u16) -> Result<Vec<SocketAddr>> {
+    if let Some(addr) = per_peer_override(&peer.id)? {
+        return Ok(vec![addr]);
+    }
     if let Some(addr) = loopback_override("NIRULINK_TEST_PEER")? {
         return Ok(vec![addr]);
     }
     tailscale_addrs(peer, port)
+}
+
+/// Connect to the first of `addrs` that answers within `timeout`.
+pub fn connect(addrs: &[SocketAddr], timeout: std::time::Duration) -> Option<std::net::TcpStream> {
+    addrs
+        .iter()
+        .find_map(|a| std::net::TcpStream::connect_timeout(a, timeout).ok())
 }
 
 #[cfg(test)]
@@ -159,5 +197,16 @@ mod tests {
             loopback_override("NIRULINK_TEST_OVERRIDE_PROBE").unwrap(),
             None
         );
+        // Per peer: loopback only, and only for the peer it names.
+        std::env::set_var("NIRULINK_TEST_PEERS", "nA=127.0.0.1:4001 nB=127.0.0.1:4002");
+        assert_eq!(
+            per_peer_override("nB").unwrap(),
+            Some("127.0.0.1:4002".parse().unwrap())
+        );
+        assert_eq!(per_peer_override("nC").unwrap(), None);
+        std::env::set_var("NIRULINK_TEST_PEERS", "nA=100.64.0.1:4001");
+        assert!(per_peer_override("nA").is_err());
+        std::env::remove_var("NIRULINK_TEST_PEERS");
+        assert_eq!(per_peer_override("nA").unwrap(), None);
     }
 }
