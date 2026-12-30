@@ -1,6 +1,6 @@
 [package]
 name = "nirulink-browser"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -8,7 +8,7 @@ description = "Native-messaging host of the NIRULINK browser extension: Helium w
 repository = "https://github.com/nirucon/nirulink"
 
 [dependencies]
-nirulink-proto = { path = "../nirulink-proto", version = "0.3.0" }
+nirulink-proto = { path = "../nirulink-proto", version = "0.4.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
