@@ -9,13 +9,20 @@
 //! Nothing listens until at least one peer is paired, and then only on this
 //! machine's Tailscale addresses. Every connection is checked with `whois`
 //! before a byte of the session leaves (see `trust::decide`).
+//!
+//! The pinned-tab sync (`pinsync`) adds a local socket for the browser
+//! hosts and a second timer, which runs every five minutes while a peer is
+//! paired and the sync is on (on the boot clock, so it fires at once after
+//! the machine wakes).
 
 use crate::files;
 use crate::index::Index;
+use crate::pinsync::{self, Sync};
 use crate::trust::{self, Trusted};
 use crate::wm::Wm;
 use crate::Result;
 use crate::{apps, clipboard, localapi};
+use nirulink_proto::pins as pp;
 use nirulink_proto::{self as proto, contract, Message, Snapshot, SourceInfo};
 use std::collections::HashSet;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -50,13 +57,12 @@ struct Timer(i32);
 
 impl Timer {
     fn new() -> Result<Self> {
+        Self::on(libc::CLOCK_MONOTONIC)
+    }
+
+    fn on(clock: libc::clockid_t) -> Result<Self> {
         // SAFETY: plain syscall; the descriptor is owned by Timer.
-        let fd = unsafe {
-            libc::timerfd_create(
-                libc::CLOCK_MONOTONIC,
-                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
-            )
-        };
+        let fd = unsafe { libc::timerfd_create(clock, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -241,6 +247,16 @@ pub fn run(args: &[String]) -> Result<i32> {
     };
     let timer = Timer::new()?;
     let workers = Arc::new(AtomicUsize::new(0));
+    // Pinned tabs: the local socket for the browser hosts, and the check
+    // for peers that came online (boot clock: it counts sleep).
+    let pins = Sync::open();
+    let pins_socket = Sync::listen();
+    let pins_timer = Timer::on(libc::CLOCK_BOOTTIME)?;
+    pins.set_timer(pins_timer.0);
+    let mut pins_armed = false;
+    let gap = |c: (u64, u64)| c.0.saturating_sub(c.1);
+    let mut slept = gap(pinsync::clocks());
+    pins.start();
     let mut listeners: Vec<TcpListener> = Vec::new();
     // Seconds of the current bind backoff; 0 when not backing off.
     let mut retry = 0u64;
@@ -285,6 +301,11 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
         }
         due = false;
+        let pins_on = wanted && Sync::enabled();
+        if pins_on != pins_armed {
+            pins_timer.arm(if pins_on { pinsync::TICK } else { 0 });
+            pins_armed = pins_on;
+        }
 
         let mut fds: Vec<libc::pollfd> = listeners
             .iter()
@@ -296,7 +317,14 @@ pub fn run(args: &[String]) -> Result<i32> {
             .collect();
         let fixed = fds.len();
         // A missing watch is a descriptor poll() ignores (-1).
-        for fd in [x_fd, watch.as_ref().map_or(-1, |w| w.0), timer.0, hup.0] {
+        for fd in [
+            x_fd,
+            watch.as_ref().map_or(-1, |w| w.0),
+            timer.0,
+            hup.0,
+            pins_socket.as_ref().map_or(-1, |l| l.as_raw_fd()),
+            pins_timer.0,
+        ] {
             fds.push(libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -332,6 +360,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             // A new pairing is worth an immediate bind attempt.
             due = true;
+            pins.changed_config();
         }
         if fds[fixed + 2].revents != 0 {
             timer.drain();
@@ -340,6 +369,22 @@ pub fn run(args: &[String]) -> Result<i32> {
         if fds[fixed + 3].revents != 0 {
             hup.drain();
             due = true;
+            pins.changed_config();
+        }
+        if fds[fixed + 4].revents != 0 {
+            if let Some(l) = &pins_socket {
+                pins.accept(l);
+            }
+        }
+        if fds[fixed + 5].revents != 0 {
+            pins_timer.drain();
+            let now = gap(pinsync::clocks());
+            let resumed = now > slept + 30;
+            slept = now;
+            pins.tick(resumed);
+            if pins_armed {
+                pins_timer.arm(pinsync::TICK);
+            }
         }
         for (i, l) in listeners.iter().enumerate() {
             if fds[i].revents == 0 {
@@ -358,11 +403,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                 }
                 workers.fetch_add(1, Ordering::SeqCst);
                 let count = Arc::clone(&workers);
+                let pins = Arc::clone(&pins);
                 let spawned = std::thread::Builder::new()
                     .name("nirulink-handoff".into())
                     .stack_size(256 << 10)
                     .spawn(move || {
-                        if let Err(e) = serve_one(stream, peer) {
+                        if let Err(e) = serve_one(stream, peer, &pins) {
                             log(&format!("{peer}: {e}"));
                         }
                         release_memory();
@@ -401,7 +447,7 @@ fn test_paths() -> Vec<proto::PathEntry> {
 /// Give the memory of a finished handoff (zstd contexts, the index, the
 /// sender threads' heaps) back to the system, so an idle serve stays small.
 /// musl does this by itself; glibc keeps freed arenas until asked.
-fn release_memory() {
+pub(crate) fn release_memory() {
     #[cfg(target_env = "gnu")]
     // SAFETY: plain allocator call, safe from any thread.
     unsafe {
@@ -422,8 +468,9 @@ fn wants(hello: &proto::Hello, layer: &str) -> bool {
         && proto::wanted(layer, &hello.only, &hello.except)
 }
 
-/// One connection: identity, HELLO, SNAPSHOT, DONE.
-fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+/// One connection: identity, then HELLO, SNAPSHOT, DONE; or the pinned-tab
+/// exchange.
+fn serve_one(mut stream: TcpStream, peer: SocketAddr, pins: &Arc<Sync>) -> Result<()> {
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let _ = stream.set_nodelay(true);
@@ -449,8 +496,13 @@ fn serve_one(mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
         format!("{} ({})", peer_id.name, peer_id.stable_id)
     };
 
-    let hello = match proto::read_frame::<_, Message>(&mut stream, proto::MAX_HELLO)? {
+    // A trusted peer only: a pinned-tab state may be larger than a HELLO.
+    let hello = match proto::read_frame::<_, Message>(&mut stream, pp::MAX_FRAME)? {
         Message::Hello(h) => h,
+        Message::Pins(theirs) => {
+            pins.answer(&mut stream, &peer_id, theirs);
+            return Ok(());
+        }
         other => {
             let _ = proto::write_frame(
                 &mut stream,

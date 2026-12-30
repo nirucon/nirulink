@@ -1,4 +1,4 @@
-const USAGE: &str = "usage: nirulink serve | trust HOST|--list|--remove HOST | handoff [HOST [--dry-run] [--json] [--workspace N] [--keep] [--timeout S]] | --version";
+const USAGE: &str = "usage: nirulink serve | trust HOST|--list|--remove HOST | handoff [HOST [--dry-run] [--json] [--workspace N] [--keep] [--timeout S]] | pins [status|list|sync|on|off] | --version";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -11,6 +11,7 @@ fn main() {
         Some("serve") => nirulink::serve::run(rest),
         Some("trust") => nirulink::trust::command(rest),
         Some("handoff") => nirulink::handoff::run(rest),
+        Some("pins") => nirulink::pinsync::command(rest),
         Some("-h") | Some("--help") | Some("help") => {
             println!("{USAGE}");
             Ok(0)

@@ -11,6 +11,8 @@ pub mod index;
 pub mod launch;
 pub mod localapi;
 pub mod net;
+pub mod pins;
+pub mod pinsync;
 pub mod serve;
 pub mod trust;
 pub mod wm;
