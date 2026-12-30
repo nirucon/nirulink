@@ -44,9 +44,9 @@ notes keep the decisions and what was verified.
   layout layer would still carry a private window's X title; `serve` blanks
   the title of every window of that browser that the extension did not
   report. (Without the extension the layout layer stays as in 0.1.0.)
-- Helium shows pinned tabs in every window (an unloaded copy in each).
-  `sanitize` keeps a pinned address only the first time it appears, so it
-  is restored once and Helium shows it everywhere again.
+- Helium shows pinned tabs in every window (a copy in each, see Pinned
+  tabs below). `sanitize` keeps a pinned address only the first time it
+  appears, so it is restored once and Helium shows it everywhere again.
 
 ## Target
 
@@ -98,6 +98,73 @@ is not in the repository (release secret `NIRULINK_EXTENSION_KEY`). It is no
 security boundary for the owner's machine (installing a CRX for this id
 needs the owner's files or root), but a public private key would let anyone
 publish an extension with the same id.
+
+## Pinned tabs
+
+The README has the user-facing rules; these are the decisions behind them.
+
+- **Model.** A last-writer-wins map per page (a state-based CRDT): page key
+  to pinned or tombstone, stamped with a hybrid logical clock (wall ms,
+  counter, random node id). Whole states are exchanged; the merge is
+  commutative, associative and idempotent, so any order of meetings between
+  machines converges (unit test with three machines and every order). The
+  first-pinned stamp (the order) merges by minimum. Tombstones live 30
+  days; a machine offline for longer pins its old pages again. A stamp more
+  than a day ahead is refused (no convergence for that one entry, but no
+  flapping either: both sides keep what they have).
+- **Keys.** Compared by a normalised address (scheme and host in lower case,
+  no default port, no fragment, no trailing slash on a path, an empty path
+  as `/`); opened by the address it was pinned with. The fragment is
+  dropped because single-page apps change it all the time and pinned mail
+  or chat tabs would otherwise be new pages every minute.
+- **Identity of a tab.** The extension keeps, per tab id, the key serve gave
+  it; navigating in a pinned tab does not make it another page. After a
+  browser restart (new tab ids) a tab is matched by its key, then by the
+  last address reported for that page on this machine (reports follow
+  navigation in pinned tabs, five seconds late), then, in the first report
+  only, by the pinned page of its site it lies below, else the only
+  unmatched pinned page of its site.
+- **Where the logic lives.** All matching and merging is in Rust
+  (`src/pins.rs`, unit tested); the extension only reports tab ids,
+  addresses, its keys and what the user unpinned, and carries out opens and
+  closes. A second normaliser in JavaScript could disagree and duplicate.
+- **Transport.** The browser host passes reports to `serve` on a local
+  socket and does not wait; `serve` answers through the host's own socket
+  (`pins.apply`), so neither ever waits on the other. Reports carry a
+  sequence number; an older one that arrives late is dropped. Peers:
+  `Message::Pins` instead of a HELLO on the usual connection, after the
+  same `whois` and StableID check; an older peer answers "expected hello"
+  and is skipped. Changes go out at once; peers that were offline catch up
+  at serve's start, after a wake (serve's timer runs on the boot clock and
+  compares it with the monotonic clock to notice sleep), and on the
+  five-minute check of who came online. A failed peer that looked online
+  is tried again after 30 s.
+
+### Helium's shared pinned tabs (verified with Helium 0.23.4.1)
+
+A probe extension (tabs permission, console log) showed:
+
+- Every normal window has its own copy of every pinned tab, each with its
+  own tab id. Pinning a tab in one window creates pinned copies in all the
+  others (`onCreated` with `pinned`); a new window gets copies too.
+- Unpinning one copy unpins all of them; they stay open as normal tabs.
+- Removing a pinned copy (`tabs.remove`) makes Helium create a new pinned
+  copy in that window at once. Ctrl+W and a middle click do not close a
+  pinned tab; the tab menu has Unpin, "Return to pinned URL" and "Use
+  current URL as pinned URL".
+- Closing a window first unpins that window's copies (`pinned: false`),
+  then removes them with `isWindowClosing`.
+
+Hence: an unpin counts only if the tab is still open, unpinned, when the
+report is made (a closing window's copies are gone by then); a page
+unpinned elsewhere is first unpinned (which takes every copy along) and
+then each of its tabs is closed; a copy the browser made by itself never
+pins a page again that was unpinned elsewhere, only a tab the user pinned
+(`pinned: true` in `onUpdated`) does. The same rules are right for a
+browser that pins per window.
+
+`sanitize` drops repeated pinned addresses, so `nirulink-browser dump`
+shows each pinned page once even though every window has a copy.
 
 ## Not done (yet)
 

@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+**Pinned tabs on every paired machine**
+
+- Helium's pinned tabs are kept the same on all paired machines, every page
+  once. Pinning a tab opens it on the others, pinned and in the background
+  (nothing reloads, nothing takes the focus), in the first normal window;
+  unpinning it unpins and closes it there. Pages are compared by a
+  normalised address (scheme and host case, default ports, fragment,
+  trailing slash); the order is the order of first pinning, and open tabs
+  never move. Closing a window or quitting the browser unpins nothing.
+  Private and web-app (`--app`) windows never take part; only `http`,
+  `https` and `file` addresses without credentials, at most 2 KiB, at most
+  200 pages.
+- Per-page last-writer-wins with a hybrid logical clock: a later change
+  always wins, whatever the wall clocks say, and nothing flaps; stamps more
+  than a day ahead are refused; unpins are remembered for 30 days.
+  Machines that were off or asleep catch up when serve starts, right after
+  a wake, and on a five-minute check of who came online.
+- Over the existing peer connection after the same `whois` and StableID
+  check (`Message::Pins` instead of a HELLO); an older peer is skipped.
+  `serve` gets a local socket for the browser hosts
+  (`$XDG_RUNTIME_DIR/nirulink/serve.sock`) and a five-minute timer while a
+  peer is paired and the sync is on; idle it still never wakes up
+  otherwise.
+- `nirulink pins [status|list|sync|on|off]`; `pinned_tabs = on|off` in
+  `~/.config/nirulink/config` (default on). State in
+  `~/.local/state/nirulink/pins.json` (0600); one log line per change.
+- The extension reports pinned tabs and carries out serve's answer; it
+  handles Helium's shared pinned tabs (a copy in every window). Its
+  permissions are unchanged (`tabs`, `nativeMessaging`). The host passes
+  reports on to serve.
+- Tests: the merge (uniqueness, tombstones, offline catch-up, clock skew,
+  every meeting order of three machines, restored sessions, Helium's
+  copies), and `tests/pins_e2e.rs`: two loopback serves with fake browsers
+  (in CI), and real Helium on both sides.
+
 ## 0.2.0
 
 Phases 2 to 4 of the NIRUX handoff design in one release: the app layer and

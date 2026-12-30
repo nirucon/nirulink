@@ -32,6 +32,9 @@ On the target the order is: the files are checked and fetched, then the
 windows are planned, then the programs start (each with its content), then
 the clipboard is set and the browser opens its windows.
 
+Apart from handoffs, paired machines keep Helium's **pinned tabs** the same
+everywhere, every page once (see [Pinned tabs](#pinned-tabs)).
+
 ## Commands
 
 ```sh
@@ -49,6 +52,10 @@ nirulink handoff void3 --keep       # leave the source playing
 nirulink handoff void3 --detach-remote   # tmux terminals: the folder only
 nirulink handoff void3 --max-size 500   # allow 500 MB of files (default 200)
 nirulink serve                      # the session service (niruwm-session starts it)
+nirulink pins                       # pinned-tab sync: on or off, pages, peers, last sync
+nirulink pins list                  # the pinned pages, in order, who pinned them and when
+nirulink pins sync                  # sync with every online paired machine now
+nirulink pins off                   # stop syncing pinned tabs here (nirulink pins on: again)
 
 nirulink-browser install --host PATH --crx PATH   # register host and extension (no sudo)
 nirulink-browser install --remove
@@ -163,9 +170,12 @@ nirulink handoff void3
   Versioned with `v`; unknown fields and messages are ignored.
 - `serve` has one thread: `poll()` without a timeout over the listeners, the
   X connection (it leaves with the session), an inotify watch and a signalfd
-  for pairing changes, and a timerfd that only runs while it retries a bind
-  because Tailscale is not up yet. Idle it never wakes up. A handoff runs on
-  one short-lived worker thread (two at most).
+  for pairing changes, a timerfd that only runs while it retries a bind
+  because Tailscale is not up yet, its local socket for the browser hosts
+  (pinned tabs) and the pinned-tab check, a timerfd that fires every five
+  minutes while a peer is paired and the sync is on. Otherwise idle it never
+  wakes up. A handoff runs on one short-lived worker thread (two at most);
+  pinned tabs are synced on one more, short-lived.
 - Each program is forked first and waits on a pipe; its NIRUWM placement (by
   process id, else class and instance) is registered; then all programs are
   let through at once. A window cannot map before its placement exists, so it
@@ -278,6 +288,13 @@ A handoff copies a session from one machine to another, so the bar is high.
   folders are refused without being opened for reading. A GET for anything
   else is answered "not in the snapshot". At most 200 MB per handoff by
   default (`--max-size`), never more than 4 GB.
+- **Pinned tabs:** with every paired machine that runs NIRULINK 0.3 or
+  later and has the sync on, the list of pinned pages: per page its address
+  (`http`, `https` or `file` only, without user names or passwords, at most
+  2 KiB), whether it is pinned or was unpinned, two clock stamps (with a
+  random node id made on this machine) and this machine's host name. Also
+  without a handoff, whenever the list changes. Never a page's title or
+  content, nothing of other tabs, nothing of private or web-app windows.
 - **What is never sent:** window contents, terminal scrollback, a clipboard
   the filter holds back (only the kind of secret is named, in the log),
   environment variables, keys or passwords, no file the snapshot does not
@@ -298,7 +315,9 @@ A handoff copies a session from one machine to another, so the bar is high.
 | A node calls itself `void3` | Names are only for finding a peer; trust is the StableID pinned at pairing, confirmed by the code. |
 | A man in the middle during pairing | The 6-digit code covers both node keys; it differs unless each side sees the real key. |
 | A hostile paired peer | It can read this machine's window layout and, as a target, start programs installed on its own side. Unpair with `nirulink trust --remove`. |
-| A broken or hostile frame | Frames are capped (64 KiB before HELLO is read, 16 MiB at most), timeouts bound every read, and at most two handoffs run at once. |
+| A broken or hostile frame | Frames are capped (4 MiB for the first frame, a HELLO or a pinned-tab state, read only after the identity check; 16 MiB at most), timeouts bound every read, and at most two handoffs run at once. |
+| A paired peer sends a hostile pinned-tab state | Only `http`, `https` and `file` addresses without user names or passwords, at most 2 KiB each; at most 200 pinned pages and 1000 entries; stamps more than a day ahead are ignored, so a peer cannot pin a page "forever" or drag the clock into the future. The extension only opens such a page as a pinned tab in the background, or unpins and closes a pinned tab. |
+| Another local program talks to serve's local socket | `$XDG_RUNTIME_DIR/nirulink/serve.sock` (0700 folder, 0600 socket, the peer's uid checked). Programs of the same user can already change the browser profile. |
 | A hostile paired source sends files | Only the paths its snapshot named, each at most its announced size, which must fit the cap; the sha256 must match the snapshot. Nothing is overwritten (rename without replace), nothing lands at a hidden path such as `~/.bashrc` or `~/.ssh/authorized_keys` (those go to the handoff folder), set-id bits and group or other write are dropped. Such a peer can already start installed programs here (the layout layer), so these rules keep planted dot files and mistakes out rather than add a wall. |
 | A lying or broken source stream | A file never grows past its announced size; the zstd window is capped at 4 MiB and at most four streams are open; compressed bytes are bounded too. The file fails, its partial copy is removed, the other files and the handoff go on. |
 | A hostile paired target asks for files | It gets only what the source's own snapshot listed, after the same checks; `/etc/passwd`, `~/../x` or a symlink out of `~` are refused. |
@@ -312,8 +331,9 @@ A handoff copies a session from one machine to another, so the bar is high.
 
 ## Browser
 
-Helium (and any Chromium) hands its windows and tabs over through two small
-parts that come with NIRULINK:
+Helium (and any Chromium) hands its windows and tabs over, and keeps its
+pinned tabs in step ([Pinned tabs](#pinned-tabs)), through two small parts
+that come with NIRULINK:
 
 - **`extension/`**: a Manifest V3 extension with the permissions `tabs` and
   `nativeMessaging` only: no host permissions, no content scripts, no
@@ -362,6 +382,80 @@ browser opens them itself:
 
 Nothing on the target is closed or replaced. `--dry-run` lists the browser
 windows it would open.
+
+### Pinned tabs
+
+Helium's pinned tabs are the same on every paired machine (othala, void3,
+niruxwork: any machines paired with `nirulink trust`), with no server in
+between: the machines tell each other over the same authenticated
+connection as a handoff.
+
+- **Pin a tab** on one machine: it opens on the others, pinned, in the
+  background (no tab is reloaded, nothing takes the focus), in the first
+  normal window, after the pinned tabs already there. Helium then shows it
+  in every window, as it does with any pinned tab.
+- **Unpin it** (or close it, in a browser that lets you close a pinned tab)
+  on one machine: it is unpinned and closed on the others.
+- **Every page once.** A page pinned on several machines, or pinned again,
+  is one page. Addresses are compared without what does not matter: the
+  scheme and host in lower case, no default port (`:80`, `:443`), no
+  `#fragment`, no trailing slash on a path, an empty path as `/`. The path
+  and the query stay as they are (`/a?x=1` and `/a?x=2` are two pages). The
+  page opens at the address it was pinned with, fragment included.
+  NIRULINK never opens a second tab for a page that is pinned already, and
+  never closes a tab you pinned yourself: if you pin a page that is already
+  pinned, you have two tabs of it until you unpin one (that is no unpin of
+  the page).
+- **Order:** pages open in the order they were first pinned, each after the
+  pinned tabs that are there; tabs that are already open never move.
+- **Machines that are off or asleep catch up:** when `serve` starts (with
+  the session), right after a wake from sleep, and every five minutes for a
+  machine that came online in the meantime. `nirulink pins sync` does it at
+  once. A pinned tab that navigated stays the same page: after a restart
+  of the browser it is recognised by the address it had last, or as a page
+  under a pinned address of its site.
+- **Closing a window, or quitting the browser, unpins nothing.** A pinned
+  page whose tabs all went with a closed window opens again in a window
+  that is left. With no normal window open (or Helium not running), nothing
+  is opened; the pages come when Helium starts and its extension connects.
+- **Only normal windows:** private windows never take part, and web-app
+  windows (NIRUWEBAPP, `--app`) neither report their tabs nor get pinned
+  tabs.
+- **Only web pages and files:** `http`, `https` and `file` addresses up to
+  2 KiB, without user names or passwords. Pinned browser pages
+  (`chrome://...`) and longer addresses stay on their machine. At most 200
+  pinned pages.
+
+How it decides: each machine keeps, per page, whether it is pinned or was
+unpinned (a tombstone), stamped with a hybrid logical clock (the wall clock
+in milliseconds, a counter, and a random node id that breaks ties). Two
+machines exchange their whole list and keep, per page, the newer stamp. A
+machine's clock moves past every stamp it has seen, so a change made after
+seeing another one always wins, even when the wall clocks disagree: a wrong
+clock can neither undo a later edit nor make tabs flap. Stamps more than a
+day ahead of the local clock are ignored. Tombstones are forgotten after 30
+days: a machine that was offline longer than that and still has the page
+pinned pins it again for all.
+
+In `~/.config/nirulink/config`:
+
+```
+pinned_tabs = on        # default; off: this machine keeps its pinned tabs to itself
+```
+
+`nirulink pins off` and `nirulink pins on` write that line. While it is off,
+nothing is opened or closed here and nothing is sent or taken; what you pin
+and unpin meanwhile is still noted, so turning it on later does not undo it.
+
+The state is in `~/.local/state/nirulink/pins.json` (0600). `serve` logs
+what it does to the session log, one line per change (`pinned tabs: 1
+pinned, 0 unpinned here`, `pinned tabs: void3: took its changes`, `opened
+1, closed 0 in browser 4242`, and why a machine could not be reached, once).
+
+Each machine must be paired with at least one other that is online when it
+is: pages travel on from machine to machine, so othala, void3 and niruxwork
+need not all be paired with each other, but pairing each with each is the
+quickest. A machine with an older NIRULINK is skipped (once, in the log).
 
 ### Installation (per user, no sudo, no developer mode)
 
@@ -427,16 +521,42 @@ The release workflow packs it from the `NIRULINK_EXTENSION_KEY` secret.
 ```sh
 cargo build --release --workspace
 cargo build --release --workspace --target x86_64-unknown-linux-musl   # what a release ships
-cargo test --workspace      # protocol, contract, files, clipboard filter, whois table, pairing CLI, browser contract
-# The layout and files layers (in CI too):
-NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e --test files_e2e -- --ignored \
-    a_session_moves_between_two_displays files_follow_a_handoff
+cargo test --workspace      # protocol, contract, files, clipboard filter, whois table, pairing CLI, browser contract, pinned-tab merge
+# The layout and files layers, and pinned tabs between two serves (in CI too):
+NIRUWM_BIN=/path/to/niruwm cargo test --release --test e2e --test files_e2e --test pins_e2e -- --ignored \
+    a_session_moves_between_two_displays files_follow_a_handoff pinned_tabs_follow_between_two_machines
 # Local only: they need NIRUTERM 0.4, NPLAY 2.1, mpv, ffmpeg, xclip and Helium.
 NIRUWM_BIN=… NIRUTERM_BIN=… NPLAY_BIN=… cargo test --release --test e2e content_moves -- --ignored
 NIRUWM_BIN=… cargo test --release --test browser_e2e -- --ignored
 cargo test --release -p nirulink-browser --test helium -- --ignored
 NIRUWM_BIN=… NIRUTERM_BIN=… NPLAY_BIN=… cargo test --release --test combined_e2e -- --ignored
+cargo test --release --test pins_e2e -- --ignored pinned_tabs_in_real_helium   # needs Helium, Xvfb, xdotool
 ```
+
+`pins_e2e` runs two `serve` on loopback, each with its own fake LocalAPI
+(the other is a paired, online peer), home, state and runtime directory,
+on two private Xvfb displays (`NIRULINK_PINS_DISPLAYS`, default
+`:116 :117`); the second machine's clock runs an hour behind
+(`NIRULINK_TEST_CLOCK_SKEW_MS`, honoured only with the loopback bind).
+`pinned_tabs_follow_between_two_machines` gives each a small fake browser
+that plays the extension and its host: a pin goes over once, a pin of the
+same page adds nothing, an unpin made by the slow clock still wins and
+closes the tab on the other side, a machine whose serve was down catches up
+when it starts, a peer offline in Tailscale is not tried and gets the pin
+from `nirulink pins sync`, `pinned_tabs = off` keeps a machine out until it
+is on again, and serve stays asleep when idle.
+`pinned_tabs_in_real_helium` does it with Helium and the extension on both
+sides: two pinned tabs go over in the background (the active tabs and the
+focus stay, a web-app window gets nothing), an unpin through Helium's tab
+menu goes over, and quitting and restarting Helium unpins and doubles
+nothing.
+
+Measured on urdr (Core i7-11700K, other builds running; release glibc
+builds, Helium 0.23.4.1): a pin reached the other serve's browser in about
+100 ms with the fake browser and 0.66 s from Helium to Helium (the
+extension waits half a second to gather a burst of changes); a serve that
+starts catches up in about 100 ms; serve idles at 0 wakeups and 3.4 to
+3.5 MB RSS after the sync (glibc).
 
 The serve budget (under 3 MB RSS) holds for the static binary; the tests
 check it there (`--target x86_64-unknown-linux-musl`) and hold a glibc build
