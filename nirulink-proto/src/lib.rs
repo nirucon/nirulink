@@ -19,6 +19,10 @@
 //! [`Message::Pins`] instead of a HELLO; the other side merges it and
 //! answers with its own. An older peer answers "expected hello".
 //!
+//! Fleet pairing and continue (optional, [`presence::VERSION`]): a
+//! connection may begin with [`Message::Fleet`], [`Message::Ask`] or
+//! [`Message::Take`] instead of a HELLO (see [`presence`]).
+//!
 //! The crate has no I/O policy of its own for the machine-to-machine side
 //! (no sockets, no threads). The app contract, which apps implement without
 //! the daemon, is in [`contract`]: one self-contained file apps may copy.
@@ -27,6 +31,7 @@
 
 pub mod browser;
 pub mod pins;
+pub mod presence;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -72,6 +77,17 @@ pub enum Message {
     /// Either way: the whole pinned-tab state. The side that connects sends
     /// it instead of a HELLO; the other answers with its own (see [`pins`]).
     Pins(pins::Pins),
+    /// Pair with the owner's other machine (`nirulink trust --fleet`).
+    Fleet(presence::Fleet),
+    /// The answer to [`Message::Fleet`].
+    FleetReply(presence::FleetReply),
+    /// Continue: when was this machine last used, and what does it show.
+    Ask(presence::Ask),
+    /// The answer to [`Message::Ask`].
+    Presence(presence::Presence),
+    /// Continue: send these app states and files (answered with a
+    /// [`Snapshot`], then GET and DONE as in a handoff).
+    Take(presence::Take),
     /// A message this version does not know.
     #[serde(other)]
     Unknown,
@@ -629,6 +645,51 @@ mod tests {
                     added: pins::Hlc::default(),
                     host: "void3".into(),
                 }],
+            }),
+            Message::Fleet(presence::Fleet {
+                v: presence::VERSION,
+                host: "othala".into(),
+                dry_run: true,
+            }),
+            Message::FleetReply(presence::FleetReply {
+                v: presence::VERSION,
+                ok: true,
+                already: false,
+                host: "void3".into(),
+                nirulink: "0.4.0".into(),
+                ..Default::default()
+            }),
+            Message::Ask(presence::Ask {
+                v: presence::VERSION,
+                host: "othala".into(),
+            }),
+            Message::Presence(presence::Presence {
+                v: presence::VERSION,
+                host: "void3".into(),
+                idle_ms: 4200,
+                locked: false,
+                tab: Some(presence::Tab {
+                    url: "https://example.org/".into(),
+                    title: "Example".into(),
+                }),
+                music: Some(presence::Music {
+                    app: "niruamp".into(),
+                    title: "Song".into(),
+                    artist: "Band".into(),
+                    position: 83.5,
+                    playing: true,
+                    key: "navidrome:42".into(),
+                }),
+                document: Some(presence::Document {
+                    app: "nirunote".into(),
+                    path: "~/Notes/a.md".into(),
+                }),
+            }),
+            Message::Take(presence::Take {
+                v: presence::VERSION,
+                host: "othala".into(),
+                music: true,
+                document: "~/Notes/a.md".into(),
             }),
             Message::Snapshot(Snapshot {
                 v: VERSION,
